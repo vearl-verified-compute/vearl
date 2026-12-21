@@ -187,6 +187,13 @@ fn main() {
             _ => panic!("unknown argument: {a}"),
         }
     }
+    // The flags that make a worker CHEAT exist to test the fraud proofs. A node that runs one by mistake (a copied command line) would lose its bond and
+    // feed the disputes of everybody else, so they only work when the operator says out loud that this is a test (audit 2026-12-21, B6).
+    let cheating = cheat || cheat_act || no_serve || cheat_garbage || cheat_sum || cheat_elem || cheat_col || cheat_l2 || infer_cheat_op.is_some();
+    if cheating && std::env::var("VEARL_TEST_FLAGS").as_deref() != Ok("1") {
+        eprintln!("refused: --cheat*, --no-serve and --infer-cheat-op make this node publish wrong or missing results (test only). Set VEARL_TEST_FLAGS=1 if this is a test network.");
+        std::process::exit(2);
+    }
     assert!(!(seed.is_some() && miner_wallet.is_some()), "--mine-seed and --miner-wallet are mutually exclusive");
     assert!(partner_cmd.is_none() || seed.is_some() || miner_wallet.is_some(), "--partner-cmd requires a mining node (--miner-wallet)");
     assert!(qtc_miner.is_none() || seed.is_some() || miner_wallet.is_some(), "--qtc-miner requires a mining node (--miner-wallet)");

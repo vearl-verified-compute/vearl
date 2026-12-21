@@ -7,6 +7,7 @@ work (deep reorganisation by replay), (2) the money supply invariant holds every
     python3 tools/fork_test.py [PARTITION_DURATION_SECONDS=90]       # after cargo build --release --bins
 """
 import os, re, sys, time
+os.environ.setdefault("VEARL_TEST_FLAGS", "1")  # the cheating worker of this test needs it
 sys.path.insert(0, os.path.dirname(__file__))
 from netlab import Lab, run
 

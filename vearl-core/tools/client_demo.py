@@ -2,6 +2,7 @@
 """Demonstration of the Python SDK (tools/vearl_client.py) against REAL nodes: an honest worker (product paid) and a
 cheating worker (fraud detected by Freivalds, fraud proof published, worker penalised)."""
 import os, sys, time
+os.environ.setdefault("VEARL_TEST_FLAGS", "1")  # the cheating worker of this demo needs it
 sys.path.insert(0, os.path.dirname(__file__))
 import numpy as np
 from netlab import Lab

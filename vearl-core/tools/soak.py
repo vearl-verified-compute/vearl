@@ -8,6 +8,7 @@ Verdict: (1) the 4 nodes converge to the same tip, (2) the money supply invarian
     python3 tools/soak.py [DURATION_SECONDS=300] [SEED=1]      # after cargo build --release --bins; pip install cryptography
 """
 import json, os, random, re, signal, subprocess, sys, tempfile, time, urllib.request
+os.environ.setdefault("VEARL_TEST_FLAGS", "1")  # the cheating worker of this soak test needs it
 sys.path.insert(0, os.path.dirname(__file__))
 import chain_ref as C
 

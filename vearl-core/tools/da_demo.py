@@ -6,6 +6,7 @@ bond shared, escrow returned. Then the honest case: same request, the worker ser
     python3 tools/da_demo.py [model=models/digits-cnn-maxpool.json]
 """
 import json, os, sys, time
+os.environ.setdefault("VEARL_TEST_FLAGS", "1")  # the withholding worker of this demo needs it
 sys.path.insert(0, os.path.dirname(__file__))
 from netlab import Lab, run
 
