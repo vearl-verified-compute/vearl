@@ -27,6 +27,11 @@ jobs:
       - name: python dependencies
         run: pip install cryptography
       # CPU build: the GPU kernels need a CUDA toolkit and a card, they are tested by hand (docs/15 section 3)
+      # the network tests open thousands of short connections: the closed ones keep their local port for a while, and the Windows runner has only 16,000
+      - name: more local ports (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: netsh int ipv4 set dynamicport tcp start=10000 num=55000
       - name: build
         run: cargo build --release --bins
       - name: test
