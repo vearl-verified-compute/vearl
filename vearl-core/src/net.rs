@@ -1965,10 +1965,8 @@ fn on_msg_reply(sh: &Arc<Shared>, n: &mut Node, m: &Msg) -> Option<Msg> {
             Some(c) => Msg::InferGen(c),
             None => Msg::Ack { ok: false, info: "no such result here".into() },
         }),
-        Msg::GetInferSpan { job, op, lo, len } => Some(match n.infer_worker.as_ref().and_then(|w| w.span(job, *op as usize, *lo as usize, *len as usize).ok()) {
-            Some(o) => Msg::InferSpan(o),
-            None => Msg::Ack { ok: false, info: "no such result here".into() },
-        }),
+        // `GetInferSpan` is answered before the lock is taken (above, with a limit on the openings in flight): opening a span under the global lock would stop the node (audit B10)
+        Msg::GetInferSpan { .. } => None,
         Msg::GetL2Chunk { job, chunk } => Some(match n.l2_runs.get(job) {
             Some(r) if (*chunk as usize) < r.outs.len() => Msg::L2ChunkData { out: r.outs[*chunk as usize].clone(), path: r.tree.proof(*chunk as usize) },
             _ => Msg::Ack { ok: false, info: "no such chunk".into() },
