@@ -48,6 +48,7 @@ fn main() {
     println!("cargo:rerun-if-changed=gpu/vearl_gpu.cu");
     println!("cargo:rerun-if-changed=gpu/vearl_render2.cu");
     println!("cargo:rerun-if-changed=gpu/vearl_render3.cu");
+    println!("cargo:rerun-if-changed=gpu/vearl_int16.cu");
     if env::var("CARGO_FEATURE_GPU").is_err() {
         return;
     }
@@ -61,7 +62,7 @@ fn main() {
     let archs = env::var("VEARL_CUDA_ARCH").unwrap_or_else(|_| default_archs());
     let list: Vec<String> = archs.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
     assert!(list.iter().all(|a| a.parse::<u32>().map_or(false, |v| v >= 80)), "VEARL_CUDA_ARCH: architectures >= 80 only (e.g. 80,86,89,90,120)");
-    let sources = [("gpu/vearl_gpu.cu", "vearl_gpu.o"), ("gpu/vearl_render2.cu", "vearl_render2.o"), ("gpu/vearl_render3.cu", "vearl_render3.o")];
+    let sources = [("gpu/vearl_gpu.cu", "vearl_gpu.o"), ("gpu/vearl_render2.cu", "vearl_render2.o"), ("gpu/vearl_render3.cu", "vearl_render3.o"), ("gpu/vearl_int16.cu", "vearl_int16.o")];
     let mut objs = vec![];
     for (src, name) in sources {
         let obj = out.join(name);
