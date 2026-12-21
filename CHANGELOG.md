@@ -3,6 +3,26 @@
 All notable changes to the testnet software are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/);
 versions are testnet releases, not stable releases.
 
+## [Unreleased] - Testnet 2 (launch: 2027-01-12 14:00 UTC)
+
+New genesis: the chain, the job market and the transaction format change (Testnet 1 data is not carried over).
+
+### Protocol and engine
+- **16-bit integer operations for large models** (`docs/23`, `src/int16.rs`, `tools/int16_ops.py`, `tools/qwen3_int16.py`). Qwen3-Embedding-4B computed with integers alone keeps a cosine of 0.998 with the floating-point model; the numpy reference and the GPU give the same bits. Nothing on chain uses them yet.
+- **large-model inference jobs verified by blind re-execution** (`docs/24`, `src/infer.rs`, `src/inferjob.rs`, `TxKind::Infer`): k executions committed in secret, disputes down to one operation judged by the chain, public challenge window, payment after the window. Reference engine, state machine, worker loop in the node (`--infer-model`), client commands (`infer-submit`, `infer-status`, `infer-result`), models listed in the genesis file, multi-head attention operations and a parallel bulk executor that gives the judge's bits; the real Qwen3-Embedding-0.6B and 4B run through it with the same integers as the GPU engine (`vearl-infermodel`, `tools/export_qwen3_model.py`). No GPU kernel yet.
+- **A signed transaction binds the chain** (`types::tx_message`, `SignedTx::new_on`, `State.chain_id`): the signed message is a domain string, the genesis hash and the transaction, so a Testnet 1 transaction is invalid on Testnet 2 and no transaction can be replayed on another network. Test: `tests/chain_id.rs`; the frozen vectors were regenerated.
+- **A full mempool replaces its worst entry** instead of refusing newcomers (`net::make_room`), and a block takes one transaction per sender per round, better fee first, so one account cannot fill a block (`tests/mempool_flood.rs`).
+- **A poisoned lock no longer takes a node down** (`src/relock.rs`) and the release build keeps overflow checks; a remote request with an out-of-range span can no longer panic the inference handler (`tests/infer_robust.rs`).
+- **Requests are 25 times cheaper to open** (`Conn::connect` sets TCP_NODELAY; 43 ms to 1.7 ms per request, `tests/request_cost.rs`).
+- **GPU executor for the 16-bit operations** (`gpu/vearl_int16.cu`, `src/int16gpu.rs`): tensor-core matrix products, the whole program on the card, BLAKE3 Merkle hashing of the trace on the card, and a lean mode where only the result comes back and the trace is recomputed and compared with its commitments if a dispute opens. Every result is bit for bit the CPU reference. Measured on an NVIDIA A10 and an RTX 4070 SUPER with identical trace roots (`docs/26`, `tools/perf`): Qwen3-4B on a 512-token prompt 6.9 s to 0.157 s, one generation step 0.44 s to 0.024 s (A10).
+
+### Fixes and tooling
+- rc28: **a full disk can no longer erase part of the chain** (`src/net.rs`). A block that could only be written in part stayed in the block file; the node went on writing after it, and the next start silently cut the file at the damaged block: on 2026-11-19 this removed 30 hours of testnet 1. A failed write is now undone at once; at start, whatever follows the last good block is first saved to `chain.rejected-<time>` (the node does not start if it cannot be saved); and a reorganisation only rewrites the end of the file instead of a full second copy of the chain.
+- rc28: **a new difficulty rule, `AsertRelative`, for the next testnets** (genesis parameter). ASERT counts the schedule from the first block, so after a stop of the network the difficulty stays at the minimum until the lost time is caught up (about a block per second for weeks after 2026-11-19). The new rule is the same exponential rule applied from the parent block, with a solve time counted for at most 30 blocks. The genesis of testnet 1 keeps ASERT.
+- rc28: **the end of a testnet also closes the pool ledgers** (`tools/testnet_rewards.py --end`, `deploy/rewards/vearl-rewards.sh` `VEARL_TESTNET_END`). `--end` left out later blocks but kept later pool hours, which gave active days and a share of the last day for work done after the end; after the end the hourly job publishes nothing.
+- rc28: **a node gives its free memory back to the system once a minute** (`src/heap.rs`, Linux): the allocator kept the freed blocks in its arenas and a node grew to several GB in a few days.
+- rc28: **the pool audit no longer holds every hour of a pool when it runs out of work budget** (`src/poolpoints.rs`, `vearl-pool-audit --max-matrix-builds`). The audit may rebuild the native matrices 400 times to recompute sampled shares; one hour of a pool needs about one build, so after 14 days of testnet (490 hours of documents) the three biggest pools hit the limit, a single global suspicion marked every hour of each of them "suspect" and held it, and the pool miners disappeared from the leaderboard (77 miners listed instead of about 1,000). The limit is now 5,000 builds and can be set; running out of it is information (`audit_budget`) and holds only the hours that were not recomputed (`audit_budget_epoch`).
+
 ## [0.1.0] - public testnet (launch: 2026-10-23 16:00 UTC)
 
 First public release of the source code.

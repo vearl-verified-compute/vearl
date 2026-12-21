@@ -8,7 +8,7 @@ Vearl is a proof-of-useful-work blockchain for GPUs. Miners do not spend their h
 paying clients (AI models, rendering, linear algebra) in exact integer arithmetic, and the chain checks every result before anyone is paid.
 
 [![CI](https://github.com/vearl-verified-compute/vearl/actions/workflows/ci.yml/badge.svg)](https://github.com/vearl-verified-compute/vearl/actions/workflows/ci.yml)
-[Website](https://vearl.org) · [Discord](https://discord.gg/8UxEtX9mE4) · [X](https://x.com/vearl_org) · [Releases](https://github.com/vearl-verified-compute/vearl/releases) · [Security policy](SECURITY.md)
+[Website](https://vearl.org) · [Discord](https://discord.com/invite/8UxEtX9mE4) · [X](https://x.com/vearl_org) · [Releases](https://github.com/vearl-verified-compute/vearl/releases) · [Security policy](SECURITY.md)
 
 > **Testnet 2 starts on Tuesday 12 January 2027 at 14:00 UTC.**
 > Testnet software: not audited, its tokens have no value, and the network can be reset. Do not put real funds on it.
@@ -46,9 +46,11 @@ The design, with each claim labelled as implemented, measured, simulated or stil
 Testnet 2 also brings a GPU path for executors, a chain identifier in every signed transaction (so a transaction can never be replayed on
 another network) and a full round of security fixes.
 
-**Where the code is.** The Testnet 2 code is published step by step before the launch. What is in this repository today is the Testnet 1
-code base, the foundation Testnet 2 builds on: consensus, the compute market, the verifiable-computation layers, the GPU kernels, the
-miner, the node and the wallet.
+**Where the code is.** This repository holds the Testnet 2 code: the 16-bit integer operations (`vearl-core/src/int16.rs`), the
+verified-inference engine (`infer.rs`, `inferjob.rs`, `inferworker.rs`), the GPU executor (`vearl-core/gpu/vearl_int16.cu`,
+`int16gpu.rs`), the model exporters and simulations (`vearl-core/tools/`), the benchmark suite (`vearl-core/tools/perf/`) and the website
+of Testnet 2 (`site-t2/`), on top of the Testnet 1 code base (consensus, the compute market, the miner, the node and the wallet). The
+model weight files are too big to be stored here: they are published at launch, with the miner build and the download manifest.
 
 ## How the chain works
 
@@ -80,6 +82,7 @@ network from scratch (genesis, seed node, faucet, explorer) is in `docs/06`, poo
 cd vearl-core
 cargo build --release                       # CPU build (add --features gpu with the CUDA toolkit installed: docs/15)
 cargo test --release                        # protocol, market, network, fuzzing and the frozen vectors
+cargo test --release --features gpu         # adds the GPU executor tests (an NVIDIA card and the CUDA toolkit)
 cargo run --release --bin devnet            # a complete local demonstration (nodes, market, fraud proof)
 ```
 
@@ -98,6 +101,7 @@ More demos (inference, rendering, linear algebra, endurance, chain split and mer
 | `vearl-core/models/` | small demonstration models (see its README) |
 | `docs/` | specification, design, threat model, economics and guides |
 | `site/` | the website of Testnet 1, the explorer, the job page and the faucet page |
+| `site-t2/` | the website of Testnet 2: the four models, the protocol, the whitepaper |
 | `deploy/` | install scripts, systemd units, nginx configuration, release packaging, job gateway, monitoring |
 | `brand/` | logo, mark and banners |
 
@@ -107,7 +111,8 @@ More demos (inference, rendering, linear algebra, endurance, chain split and mer
 |---|---|
 | `docs/00`, `docs/01` | the candidate architecture and the state of the art |
 | `docs/whitepaper-testnet2.md` | **Testnet 2 whitepaper**: re-execution, exact integer models, the four models, the GPU path, economics, limits |
-| `docs/23`, `docs/24` | Testnet 2 design notes: 16-bit integer operations; verifying large models by blind re-execution (drafts: the code they describe is published step by step) |
+| `docs/23`, `docs/24` | Testnet 2 design notes: 16-bit integer operations; verifying large models by blind re-execution |
+| `docs/26`, `docs/27` | Testnet 2 performance: audit, results measured on two GPUs, roadmap; design of longer contexts |
 | `docs/02` | **design v1**: work, market, security, roadmap, GPU performance |
 | `docs/03` | attack analysis of the work (a low-rank flaw was found and fixed) |
 | `docs/04`, `docs/05` | economics and difficulty retargeting; compute types and what is verifiable |
