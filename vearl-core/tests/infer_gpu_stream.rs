@@ -1,5 +1,6 @@
 //! The streaming mode of the whole-program GPU run (the tensors do not all fit in the memory of the card): same values as the CPU. Alone in its file
 //! because it sets a process-wide pool size. Needs an NVIDIA GPU (`cargo test --release --features gpu --test infer_gpu_stream`).
+#![cfg(feature = "gpu")]
 use std::sync::{Arc, Mutex};
 
 /// The pool size is process-wide: the two tests that set it must not overlap.

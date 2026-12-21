@@ -1,6 +1,7 @@
 //! A generation whose steps run lean on the card (the trace stays there, the rows of the earlier tokens are the ones the card kept) is the generation of the CPU, and an
 //! honest executor of this kind wins every dispute against a cheater and loses to nobody honest. Needs an NVIDIA GPU
 //! (`cargo test --release --features gpu --test infer_gen_gpu`).
+#![cfg(feature = "gpu")]
 use std::sync::Arc;
 use vearl_core::infer::*;
 

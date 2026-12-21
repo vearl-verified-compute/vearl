@@ -1,5 +1,6 @@
 //! The GPU execution of the matrix products (`int16gpu`) gives the values of the CPU code, tensor for tensor. Needs an NVIDIA GPU
 //! (`cargo test --release --features gpu --test infer_gpu`).
+#![cfg(feature = "gpu")]
 use std::sync::Arc;
 use vearl_core::infer::*;
 
