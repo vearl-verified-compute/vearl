@@ -1,0 +1,113 @@
+{
+ "prefill": {
+  "q06:128": {
+   "tokens": 128,
+   "runs": 10,
+   "values": 128581632,
+   "run_s": {
+    "min": 0.0347,
+    "p50": 0.0373,
+    "p95": 0.039,
+    "max": 0.039
+   },
+   "hash_s": {
+    "min": 0.0002,
+    "p50": 0.0002,
+    "p95": 0.0002,
+    "max": 0.0002
+   },
+   "trace_root": "c126cc2983f5204611960f1125665d032c5f926cc888d3994c3c7147af5f673a",
+   "gpu": {
+    "avg_power_w": 46.4,
+    "peak_mem_mib": 2263.0,
+    "avg_util_pct": 22.6,
+    "energy_per_run_j": 2.27
+   },
+   "root_check": "ok"
+  },
+  "q06:128:lean": {
+   "tokens": 128,
+   "runs": 10,
+   "values": 131072,
+   "run_s": {
+    "min": 0.0097,
+    "p50": 0.0101,
+    "p95": 0.0105,
+    "max": 0.0105
+   },
+   "hash_s": {
+    "min": 0.0002,
+    "p50": 0.0002,
+    "p95": 0.0002,
+    "max": 0.0002
+   },
+   "trace_root": "c126cc2983f5204611960f1125665d032c5f926cc888d3994c3c7147af5f673a",
+   "gpu": {
+    "avg_power_w": 38.5,
+    "peak_mem_mib": 2263.0,
+    "avg_util_pct": 1.0,
+    "energy_per_run_j": 0.43
+   },
+   "root_check": "ok"
+  },
+  "q06:512": {
+   "tokens": 512,
+   "runs": 5,
+   "values": 690487296,
+   "run_s": {
+    "min": 0.1707,
+    "p50": 0.1839,
+    "p95": 0.1977,
+    "max": 0.1977
+   },
+   "hash_s": {
+    "min": 0.0002,
+    "p50": 0.0002,
+    "p95": 0.0002,
+    "max": 0.0002
+   },
+   "trace_root": "2b3303f29aed359a4db754e3bf6791264669805faef7f7829bec2dae1cba0706",
+   "gpu": {
+    "avg_power_w": 60.7,
+    "peak_mem_mib": 3461.0,
+    "avg_util_pct": 55.0,
+    "energy_per_run_j": 16.29
+   },
+   "root_check": "ok"
+  },
+  "q06:512:lean": {
+   "tokens": 512,
+   "runs": 5,
+   "values": 524288,
+   "run_s": {
+    "min": 0.0659,
+    "p50": 0.0661,
+    "p95": 0.0666,
+    "max": 0.0666
+   },
+   "hash_s": {
+    "min": 0.0002,
+    "p50": 0.0002,
+    "p95": 0.0002,
+    "max": 0.0002
+   },
+   "trace_root": "2b3303f29aed359a4db754e3bf6791264669805faef7f7829bec2dae1cba0706",
+   "gpu": {
+    "avg_power_w": 52.0,
+    "peak_mem_mib": 3463.0,
+    "avg_util_pct": 62.5,
+    "energy_per_run_j": 3.84
+   },
+   "root_check": "ok"
+  }
+ },
+ "generation": {},
+ "dispute": {
+  "loser": "B",
+  "rounds": 21,
+  "bytes": 12052,
+  "largest_move": 5412,
+  "seconds": 0.0
+ },
+ "concurrency": {}
+}
