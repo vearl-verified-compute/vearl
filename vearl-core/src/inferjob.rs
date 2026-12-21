@@ -1,8 +1,8 @@
 //! Large-model inference jobs on the chain (docs/24): holders of a model, `k` blind executions with commit-reveal, agreement,
 //! disputes down to one operation (the game of `infer.rs`), a public challenge window, and payment only after that window.
 //!
-//! Draft for testnet 2. Wired into `State` and `TxKind::Infer`, but the chain does not feed it the block hashes yet
-//! (`State::record_block_hash`): a `Draw` fails closed while the seed is missing.
+//! Part of the testnet 2 consensus: wired into `State` and `TxKind::Infer`; the chain feeds it the block hashes (`State::record_block_hash`) and a
+//! `Draw` fails closed while its seed block is missing.
 use crate::crypto::*;
 use crate::infer::{self, Ctx, Dispute, Loser, Party, Program, Sampling};
 use crate::state::*;
@@ -17,6 +17,9 @@ pub const PHASE_BLOCKS: u64 = 30;
 /// Blocks a party has to make its move in a dispute.
 pub const MOVE_BLOCKS: u64 = 3;
 pub const MIN_STAKE: u64 = COIN;
+/// Public challenges one job accepts (audit 2026-12-21, B2): every lost challenge opens the window again, so without a limit a rich attacker could keep
+/// a result from being paid for ever. Two are enough: the first one can be wrong, the second one catches a result that a winning challenger got wrong too.
+pub const MAX_CHALLENGES: u8 = 2;
 pub const MAX_K: u8 = 3;
 /// Price of a billion multiply-accumulates of ONE execution (testnet value, to be set again on the mainnet from measured costs: a 4B
 /// model on 8 tokens is about 32 of them, a 6B protein model on 300 residues about 1,900).
@@ -188,6 +191,8 @@ pub struct InferJob {
     /// Stakes of the parties that lost: half goes to the winners, half is burned.
     pub pot: u64,
     pub excluded: BTreeSet<PubKey>,
+    /// Public challenges already accepted for this job (at most `MAX_CHALLENGES`).
+    pub challenges: u8,
     pub status: InferStatus,
 }
 
@@ -351,7 +356,7 @@ impl State {
         let net = escrow - burn;
         self.infer.insert(
             id,
-            InferJob { client: *from, model: *model, tokens: tokens.to_vec(), n_tokens: tokens.len() as u32, sampling, seed: id, gen, eos, k, escrow_net: net, deadline, stake: net.max(MIN_STAKE), locked: BTreeMap::new(), pot: 0, excluded: BTreeSet::new(), status: InferStatus::Drawing { at: height, tries: 0 } },
+            InferJob { client: *from, model: *model, tokens: tokens.to_vec(), n_tokens: tokens.len() as u32, sampling, seed: id, gen, eos, k, escrow_net: net, deadline, stake: net.max(MIN_STAKE), locked: BTreeMap::new(), pot: 0, excluded: BTreeSet::new(), challenges: 0, status: InferStatus::Drawing { at: height, tries: 0 } },
         );
         Ok(())
     }
@@ -486,8 +491,9 @@ impl State {
                 if !self.models.contains_key(model) {
                     return bad("unknown model");
                 }
-                if *bond == 0 && !self.holders.contains_key(from) {
-                    return bad("a new holder needs a bond");
+                // no dust holders (audit 2026-12-21, B4): every entry stays in the state of every node and in the draw
+                if *bond < MIN_STAKE && !self.holders.contains_key(from) {
+                    return bad("a new holder needs a bond of at least 1 VRL");
                 }
                 self.debit(from, *bond)?;
                 let hd = self.holders.entry(*from).or_default();
@@ -681,12 +687,16 @@ impl State {
                 if *root == agreed {
                     return bad("that is the agreed root");
                 }
+                if j.challenges >= MAX_CHALLENGES {
+                    return Ok(()); // the result has been challenged enough: no effect, like a challenge that comes too late
+                }
                 if workers.contains(from) || *from == j.client {
                     return bad("an executor or the client cannot challenge");
                 }
                 let hd = self.holders.get_mut(from).filter(|x| x.models.contains(&j.model) && x.bond >= j.stake).ok_or("only a holder of the model with enough bond can challenge")?;
                 hd.bond -= j.stake;
                 j.locked.insert(*from, j.stake);
+                j.challenges += 1;
                 let ctx = self.infer_ctx(&j)?;
                 let dispute = Dispute::new(ctx, agreed, *root)?;
                 let duel = Duel { a: workers.clone(), b: vec![*from], a_root: agreed, b_root: *root, dispute, at: height, at_ts: ts, challenge: true };

@@ -1906,7 +1906,9 @@ pub struct Prover {
 }
 
 /// The trace of the job that was computed again most recently, for all the lean provers of the process: at most one at a time (a trace is gigabytes), keyed by its root.
-static RECOMPUTED: Mutex<Option<(Hash, Arc<Vec<Vec<i16>>>)>> = Mutex::new(None);
+static RECOMPUTED: Mutex<Option<(Hash, Arc<Vec<Vec<i16>>>, std::time::Instant)>> = Mutex::new(None);
+/// How long a recomputed trace stays in memory after its last use (audit 2026-12-21, B3: after a dispute it held gigabytes for ever).
+const RECOMPUTED_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The tensors of a trace: the ones the prover holds, or the whole trace computed again.
 enum Tensors<'a> {
@@ -2040,8 +2042,9 @@ impl Prover {
         }
         let key = self.trace.root();
         let mut slot = RECOMPUTED.relock();
-        if let Some((k, t)) = slot.as_ref() {
+        if let Some((k, t, used)) = slot.as_mut() {
             if *k == key {
+                *used = std::time::Instant::now();
                 return Ok(Tensors::Again(t.clone()));
             }
         }
@@ -2055,7 +2058,21 @@ impl Prover {
             return bad("the trace computed again is not the one committed to");
         }
         let t = Arc::new(tensors);
-        *slot = Some((key, t.clone()));
+        *slot = Some((key, t.clone(), std::time::Instant::now()));
+        // the memory goes back once nobody has needed this trace for a while
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            let mut slot = RECOMPUTED.relock();
+            match slot.as_ref() {
+                Some((k, _, used)) if *k == key => {
+                    if used.elapsed() >= RECOMPUTED_TTL {
+                        *slot = None;
+                        return;
+                    }
+                }
+                _ => return, // another trace took the place (its own timer runs)
+            }
+        });
         Ok(Tensors::Again(t))
     }
 

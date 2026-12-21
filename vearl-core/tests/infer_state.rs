@@ -306,6 +306,34 @@ fn a_wrong_challenge_costs_the_challenger_its_stake_and_the_result_stands() {
 }
 
 #[test]
+fn a_result_accepts_only_a_few_public_challenges_so_that_it_cannot_be_held_back_for_ever() {
+    let mut n = net();
+    let mm = n.model.clone();
+    let toks = tokens(20, 9);
+    let (id, drawn) = start(&mut n, &toks, 2);
+    let (th, tc) = (honest(&n, &toks), cheating(&n, &toks, 3));
+    let (ph, pc) = (Prover::with_tokens(&mm, th, toks.clone()), Prover::with_tokens(&mm, tc, toks.clone()));
+    commit_reveal(&mut n, &id, &[(drawn[0], ph.trace.root()), (drawn[1], ph.trace.root())]);
+    let watchers: Vec<u8> = WORKERS.iter().copied().filter(|s| !drawn.contains(&pk(*s))).collect();
+    assert_eq!(watchers.len(), 3);
+    for w in &watchers[..MAX_CHALLENGES as usize] {
+        send(&mut n.c, *w, InferTx::Challenge { job: id, root: pc.trace.root() }).unwrap();
+        play_duel(&mut n, &id, &[(drawn[0], &ph), (drawn[1], &ph), (pk(*w), &pc)]);
+        assert!(matches!(status(&n, &id), InferStatus::Agreed { challenge: None, .. }), "a lost challenge: the result stands");
+    }
+    assert_eq!(n.c.state.infer[&id].challenges, MAX_CHALLENGES);
+    // one more: no effect, its bond is not taken, and the window is not opened again
+    let last = watchers[MAX_CHALLENGES as usize];
+    send(&mut n.c, last, InferTx::Challenge { job: id, root: pc.trace.root() }).unwrap();
+    assert!(matches!(status(&n, &id), InferStatus::Agreed { challenge: None, .. }));
+    assert_eq!(n.c.state.holders[&pk(last)].bond, 5 * COIN);
+    long_wait(&mut n.c);
+    send(&mut n.c, MINER, InferTx::Settle { job: id }).unwrap();
+    assert!(matches!(status(&n, &id), InferStatus::Settled { .. }));
+    assert!(n.c.check_supply_invariant());
+}
+
+#[test]
 fn three_executions_one_of_them_wrong_the_two_right_ones_win() {
     let mut n = net();
     let mm = n.model.clone();
@@ -355,6 +383,7 @@ fn bonds_models_and_submissions_are_checked() {
     let mm = n.model.clone();
     assert!(send(&mut n.c, 20, InferTx::Hold { model: [7; 32], bond: COIN }).is_err(), "unknown model");
     assert!(send(&mut n.c, 20, InferTx::Hold { model: n.mid, bond: 0 }).is_err(), "a new holder needs a bond");
+    assert!(send(&mut n.c, 20, InferTx::Hold { model: n.mid, bond: COIN / 2 }).is_err(), "no dust holders: a new holder brings at least 1 VRL");
     send(&mut n.c, 20, InferTx::Hold { model: n.mid, bond: 2 * COIN }).unwrap();
     assert!(send(&mut n.c, 20, InferTx::Unhold { amount: 3 * COIN }).is_err());
     send(&mut n.c, 20, InferTx::Unhold { amount: COIN }).unwrap();
