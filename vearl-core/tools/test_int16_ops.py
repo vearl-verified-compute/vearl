@@ -4,8 +4,11 @@ reference is also checked against plain Python integers. Needs torch; runs on th
 import math
 import unittest
 
-import numpy as np
-import torch
+try:
+    import numpy as np
+    import torch
+except ImportError:  # the CI image has neither: this test needs torch (and a GPU or a patient CPU)
+    raise unittest.SkipTest("numpy and torch are needed")
 
 import int16_ops as I
 

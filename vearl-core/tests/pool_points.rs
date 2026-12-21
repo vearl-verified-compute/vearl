@@ -37,7 +37,17 @@ fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
 }
 
 fn http_get(addr: &str, path: &str) -> Value {
-    let mut s = TcpStream::connect(addr).unwrap();
+    // Windows can run out of local ports for a moment when the tests poll hard: wait for one to free up
+    let mut tries = 0;
+    let mut s = loop {
+        match TcpStream::connect(addr) {
+            Err(e) if tries < 40 && matches!(e.kind(), std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            r => break r.unwrap(),
+        }
+    };
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
     let mut buf = Vec::new();

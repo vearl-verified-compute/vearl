@@ -566,7 +566,18 @@ impl Conn {
             None => (addr.to_string(), None),
         };
         let sa = std::net::ToSocketAddrs::to_socket_addrs(&direct)?.next().ok_or_else(|| ioerr("bad addr"))?;
-        let s = TcpStream::connect_timeout(&sa, Duration::from_secs(3))?;
+        // Windows runs out of local ports when a client opens thousands of short connections to the same node (AddrInUse / AddrNotAvailable on connect,
+        // the closed ones wait 60 s): a short pause lets some free up, so a polling client or test does not fail on it
+        let mut tries = 0;
+        let s = loop {
+            match TcpStream::connect_timeout(&sa, Duration::from_secs(3)) {
+                Err(e) if tries < 40 && matches!(e.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::AddrNotAvailable) => {
+                    tries += 1;
+                    thread::sleep(Duration::from_millis(100));
+                }
+                r => break r?,
+            }
+        };
         // without TCP_NODELAY the small messages of the handshake wait for the delayed ACK of the other side (about 40 ms each, measured)
         let _ = s.set_nodelay(true);
         let (r, w, remote) = handshake(s, &Keys::generate(), true, Duration::from_secs(10))?;
