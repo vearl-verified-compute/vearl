@@ -109,6 +109,22 @@ fn classify(t: &SignedTx) -> Option<(JobId, &'static str, &'static str)> {
             L2Tx::Fraud { job_id, .. } => (*job_id, "level2", "fraud_proof"),
             L2Tx::Settle { job_id } => (*job_id, "level2", "settled"),
         },
+        TxKind::Infer(m) => {
+            use crate::inferjob::{infer_gen_id, infer_id, InferTx};
+            match m {
+                InferTx::Hold { .. } | InferTx::Unhold { .. } => return None,
+                InferTx::Submit { model, tokens, k, .. } => (infer_id(from, nonce, model, tokens, *k), "model_inference", "submitted"),
+                InferTx::SubmitGen { model, tokens, new, eos, k, .. } => (infer_gen_id(from, nonce, model, tokens, *new, *eos, *k), "model_inference", "submitted"),
+                InferTx::SubmitSample { model, tokens, new, eos, sampling, k, .. } => (crate::inferjob::infer_sample_id(&infer_gen_id(from, nonce, model, tokens, *new, *eos, *k), sampling), "model_inference", "submitted"),
+                InferTx::Draw { job } => (*job, "model_inference", "drawn"),
+                InferTx::Commit { job, .. } => (*job, "model_inference", "committed"),
+                InferTx::Reveal { job, .. } => (*job, "model_inference", "revealed"),
+                InferTx::Close { job } => (*job, "model_inference", "closed"),
+                InferTx::Move { job, .. } => (*job, "model_inference", "dispute_move"),
+                InferTx::Challenge { job, .. } => (*job, "model_inference", "challenged"),
+                InferTx::Settle { job } | InferTx::SettleGen { job, .. } => (*job, "model_inference", "settled"),
+            }
+        }
     })
 }
 
@@ -157,6 +173,14 @@ impl Index {
                 day.volume += *amount as u128;
             }
             let Some((job, _kind, what)) = classify(t) else { continue };
+            // model jobs: a second copy of a step another node already made is in the chain but did nothing (inferjob.rs, "late copies")
+            if _kind == "model_inference" && self.jobs.get(&job).is_some_and(|evs| match what {
+                "settled" => evs.iter().any(|e| e.what == what),
+                "drawn" | "closed" | "challenged" => evs.iter().rev().find(|e| e.tx.is_some()).is_some_and(|e| e.what == what),
+                _ => false,
+            }) {
+                continue;
+            }
             match what {
                 "submitted" => day.jobs_submitted += 1,
                 "accepted" | "settled" | "fraud_proof" | "slash_unserved" => day.jobs_closed += 1,

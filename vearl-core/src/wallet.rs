@@ -57,7 +57,7 @@ fn unhex(s: &str) -> Result<Vec<u8>, String> {
     if s.len() % 2 != 0 {
         return Err("invalid hex".into());
     }
-    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| "invalid hex".to_string())).collect()
+    (0..s.len() / 2).map(|i| s.get(2 * i..2 * i + 2).and_then(|p| u8::from_str_radix(p, 16).ok()).ok_or_else(|| "invalid hex".to_string())).collect()
 }
 
 fn derive_key(password: &str, salt: &[u8], kp: KdfParams) -> Result<[u8; 32], String> {
@@ -161,12 +161,16 @@ impl Keystore {
         if path.exists() {
             return Err(format!("{} already exists: refusing to overwrite a wallet", path.display()));
         }
-        std::fs::write(path, serde_json::to_string_pretty(self).unwrap()).map_err(|e| e.to_string())?;
+        // `create_new`: never replaces a file, even one that appeared since the check above; 0600 from the creation on Unix
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
         }
+        use std::io::Write;
+        o.open(path).and_then(|mut f| f.write_all(serde_json::to_string_pretty(self).unwrap().as_bytes()).and_then(|_| f.sync_all())).map_err(|e| e.to_string())?;
         Ok(())
     }
 

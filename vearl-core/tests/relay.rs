@@ -37,7 +37,7 @@ fn client_tx(node: &NodeHandle, client: &SigningKey, kind: TxKind) -> Msg {
         Msg::Account { next_nonce, .. } => next_nonce,
         m => panic!("{m:?}"),
     };
-    request(&node.addr, &Msg::NewTx(SignedTx::new(Tx { from: pubkey(client), nonce, fee: 0, kind }, client))).unwrap()
+    request(&node.addr, &Msg::NewTx(SignedTx::new_on(&node.shared.genesis_hash, Tx { from: pubkey(client), nonce, fee: 0, kind }, client))).unwrap()
 }
 
 fn l2_status(node: &str, id: JobId) -> String {

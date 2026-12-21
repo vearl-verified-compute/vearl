@@ -562,8 +562,12 @@ fn hostile_documents_are_refused_or_held_and_never_trusted() {
     // work claimed for a window it was not done in: the jobs are far from the epoch
     let rep = audit_pool(&cfg, &doc(3600, &[job(5, t0 + 40 * 3600)], &[rec(0, 1)]));
     assert!(rep.has("job_outside_epoch") && rep.verdict == Severity::Fraud);
-    let rep = audit_pool(&cfg, &doc(3600, &[job(5, t0.saturating_sub(40 * 3600))], &[rec(0, 1)]));
+    let rep = audit_pool(&cfg, &doc(3600, &[job(5, t0.saturating_sub(60 * 3600))], &[rec(0, 1)]));
     assert!(rep.has("job_outside_epoch"));
+    // a job an hour or two old (the node of the pool was stuck, testnet 1 on 19 November): a person looks at it, it is not a fraud
+    let rep = audit_pool(&cfg, &doc(3600, &[job(5, t0 - 5000)], &[rec(0, 1)]));
+    assert!(rep.has("stale_jobs") && !rep.has("job_outside_epoch"), "{:?}", codes(&rep));
+    assert!(!rep.findings.iter().any(|f| f.code == "stale_jobs" && f.severity == Severity::Fraud));
     // a job whose native epoch does not match its height
     let mut bad = job(5, t0 + 10);
     bad.native_epoch = 77;
@@ -597,6 +601,14 @@ fn hostile_documents_are_refused_or_held_and_never_trusted() {
     let rep = audit_pool(&cfg, &inp);
     assert!(rep.has("audit_budget"), "{:?}", codes(&rep));
     assert!(rep.stats["shares_recomputed"].as_u64().unwrap() <= 3);
+    // running out of budget is a limit of the audit: it holds the hour that was not recomputed, it does not turn the whole pool into a suspect
+    // (2026-11-13: after 14 days of testnet every hour of every pool was held and the pool miners left the leaderboard)
+    assert!(rep.has("audit_budget_epoch"), "{:?}", codes(&rep));
+    assert!(!rep.findings.iter().any(|f| f.code == "audit_budget" && f.severity >= Severity::Suspect), "the global note is information");
+    // with a budget that is enough, nothing is held
+    cfg.max_matrix_builds = 100;
+    let rep = audit_pool(&cfg, &inp);
+    assert!(!rep.has("audit_budget") && !rep.has("audit_budget_epoch"), "{:?}", codes(&rep));
 
     // garbage in the pool's own fields never panics the audit
     let mut weird = doc(3600, &[job(5, t0 + 10)], &[rec(0, 1)]);

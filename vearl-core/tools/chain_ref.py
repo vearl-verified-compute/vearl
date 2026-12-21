@@ -51,6 +51,15 @@ def lwma_next(c, headers, fallback):
     return min(max(nxt, 1 << 16), (1 << 64) - 1)
 
 
+# The signature of a transaction covers  "vearl/tx/sign/v2\0" || chain_id || bincode(tx)  (docs/07); the reference chains of the vectors have the all-zero chain id.
+TX_SIGN_DOMAIN = b"vearl/tx/sign/v2\0"
+CHAIN_ID = bytes(32)
+
+
+def sign_bytes(raw):
+    return TX_SIGN_DOMAIN + CHAIN_ID + raw
+
+
 def tx_bytes(t):
     # Tx = from || nonce u64 || fee u64 || TxKind::Transfer (tag u32 = 0) || to || amount u64
     return (bytes.fromhex(t["from"]) + struct.pack("<QQ", t["nonce"], t["fee"]) + struct.pack("<I", 0) +
@@ -132,7 +141,7 @@ class Chain:
         miner = hd["miner"]
         for t in b["txs"]:
             try:
-                Ed25519PublicKey.from_public_bytes(bytes.fromhex(t["from"])).verify(bytes.fromhex(t["sig"]), tx_bytes(t))
+                Ed25519PublicKey.from_public_bytes(bytes.fromhex(t["from"])).verify(bytes.fromhex(t["sig"]), sign_bytes(tx_bytes(t)))
             except (InvalidSignature, ValueError):
                 raise Invalid("signature")
             if nonce.get(t["from"], 0) != t["nonce"]:
@@ -191,7 +200,7 @@ def pub_hex(seed):
 
 def make_tx(seed, nonce, fee, to, amount):
     t = {"from": pub_hex(seed), "nonce": nonce, "fee": fee, "to": to, "amount": amount}
-    t["sig"] = priv(seed).sign(tx_bytes(t)).hex()
+    t["sig"] = priv(seed).sign(sign_bytes(tx_bytes(t))).hex()
     t["id"] = tx_id(t).hex()
     return t
 
@@ -218,6 +227,8 @@ def mine_block(ch, miner, txs, ts):
 
 def main(path):
     V = json.load(open(path))
+    global CHAIN_ID
+    CHAIN_ID = bytes.fromhex(V["genesis"]["chain_id"])   # the chain id (genesis hash) every transaction signature covers
     ch = Chain(V["genesis"])
     for b in V["blocks"]:
         ch.apply(b)

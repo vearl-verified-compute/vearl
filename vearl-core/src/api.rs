@@ -3,6 +3,7 @@
 //! No endpoint handles a private key: transactions are signed by the wallet, the node only relays them.
 //! By default the API listens on the loopback interface only; for public exposure, put a TLS reverse proxy in front
 //! (the built-in HTTP server has neither TLS nor per-client rate limiting).
+use crate::relock::Relock;
 use crate::crypto::*;
 use crate::httpmini::{query_get, serve, Request, Response};
 use crate::mlp::MlpStatus;
@@ -18,6 +19,46 @@ use std::time::{Duration, Instant};
 
 static WAITERS: AtomicUsize = AtomicUsize::new(0);
 const MAX_WAITERS: usize = 16;
+
+// ---- rate limits of the public API (audit 2026-12). Every handler runs under the node lock; a lookup by identifier walks the whole chain and hashes every
+// transaction on the way, so a few requests per second from one visitor were enough to keep the node from validating blocks. The HTTP server itself has no
+// per-client limit (see the header of this file).
+/// Per visitor (the address the reverse proxy reports): tokens, refilled per second. A request costs 1 token, a heavy one 6 more.
+const IP_BURST: f64 = 60.0;
+const IP_RATE: f64 = 10.0;
+/// All visitors together, for the heavy routes only.
+const HEAVY_BURST: f64 = 8.0;
+const HEAVY_RATE: f64 = 4.0;
+static BUCKETS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (f64, Instant)>>> = std::sync::LazyLock::new(Default::default);
+
+fn take_tokens(key: &str, cost: f64, burst: f64, rate: f64) -> bool {
+    let mut m = BUCKETS.relock();
+    if m.len() > 20_000 {
+        m.retain(|_, (_, t)| t.elapsed() < Duration::from_secs(120)); // rotating addresses must not grow the table without end
+    }
+    let now = Instant::now();
+    let e = m.entry(key.to_string()).or_insert((burst, now));
+    e.0 = (e.0 + now.duration_since(e.1).as_secs_f64() * rate).min(burst);
+    e.1 = now;
+    if e.0 < cost {
+        return false;
+    }
+    e.0 -= cost;
+    true
+}
+
+/// Lets a request through? `heavy` = it may walk the chain or the state. The machine itself (the local tools) is not limited.
+fn admitted(peer: &str, heavy: bool) -> bool {
+    if peer.parse::<std::net::IpAddr>().map_or(false, |ip| ip.is_loopback()) {
+        return true;
+    }
+    take_tokens(&format!("ip:{peer}"), if heavy { 7.0 } else { 1.0 }, IP_BURST, IP_RATE) && (!heavy || take_tokens("*heavy*", 1.0, HEAVY_BURST, HEAVY_RATE))
+}
+
+/// Routes that read a lot (a walk over the blocks or over every job). The ones answered from `cached` only count when the cache misses.
+fn is_heavy(path: &str) -> bool {
+    path == "/api/search" || path.starts_with("/api/tx/") || (path.starts_with("/api/block/") && path.len() > "/api/block/".len() + 12) || (path.starts_with("/api/address/") && path.ends_with("/txs"))
+}
 
 const EXPLORER_HTML: &str = include_str!("explorer.html");
 
@@ -84,6 +125,23 @@ fn kind_json(k: &TxKind) -> Value {
                 L2Tx::Settle { job_id } => json!({ "type": "level2_settle", "job": hex(job_id) }),
             }
         }
+        TxKind::Infer(m) => {
+            use crate::inferjob::InferTx;
+            match m {
+                InferTx::Hold { model, bond } => json!({ "type": "model_hold", "model": hex(model), "bond": amount(*bond) }),
+                InferTx::Unhold { amount: a } => json!({ "type": "model_unhold", "amount": amount(*a) }),
+                InferTx::Submit { model, tokens, k, escrow, .. } => json!({ "type": "model_submit", "model": hex(model), "tokens": tokens.len(), "executions": k, "escrow": amount(*escrow) }),
+                InferTx::SubmitGen { model, tokens, new, k, escrow, .. } => json!({ "type": "model_submit_generation", "model": hex(model), "tokens": tokens.len(), "max_new_tokens": new, "executions": k, "escrow": amount(*escrow) }),
+                InferTx::Draw { job } => json!({ "type": "model_draw", "job": hex(job) }),
+                InferTx::Commit { job, .. } => json!({ "type": "model_commit", "job": hex(job) }),
+                InferTx::Reveal { job, root, .. } => json!({ "type": "model_reveal", "job": hex(job), "root": hex(root) }),
+                InferTx::Close { job } => json!({ "type": "model_close", "job": hex(job) }),
+                InferTx::Move { job, .. } => json!({ "type": "model_dispute_move", "job": hex(job) }),
+                InferTx::Challenge { job, root } => json!({ "type": "model_challenge", "job": hex(job), "root": hex(root) }),
+                InferTx::SubmitSample { model, tokens, new, k, escrow, .. } => json!({ "type": "model_submit_sampled_generation", "model": hex(model), "tokens": tokens.len(), "max_new_tokens": new, "executions": k, "escrow": amount(*escrow) }),
+                InferTx::Settle { job } | InferTx::SettleGen { job, .. } => json!({ "type": "model_settle", "job": hex(job) }),
+            }
+        }
         TxKind::Tiled(m) => {
             use crate::tiled::TiledTx;
             match m {
@@ -137,9 +195,24 @@ fn block_json(b: &Block, full: bool) -> Value {
     v
 }
 
+/// What `status` computes by walking the whole state (the supply check, the count of live accounts): recomputed at most every 5 s, not at every request.
+static STATE_FIGURES: std::sync::Mutex<Option<(Instant, Hash, bool, usize)>> = std::sync::Mutex::new(None);
+
 fn status(sh: &Arc<Shared>) -> Response {
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     let c = &n.chain;
+    let (invariant, live_accounts) = {
+        let mut f = STATE_FIGURES.relock();
+        match &*f {
+            Some((t, tip, inv, acc)) if t.elapsed() < Duration::from_secs(5) && *tip == c.tip_hash() => (*inv, *acc),
+            _ => {
+                let inv = c.check_supply_invariant();
+                let acc = c.state.accounts.values().filter(|a| a.balance != 0 || a.nonce != 0).count();
+                *f = Some((Instant::now(), c.tip_hash(), inv, acc));
+                (inv, acc)
+            }
+        }
+    };
     Response::json(
         200,
         &json!({
@@ -149,9 +222,9 @@ fn status(sh: &Arc<Shared>) -> Response {
             "supply": { "minted": amount(c.state.minted), "burned": amount(c.state.burned), "genesis": amount(c.genesis_supply) },
             "params": { "n": c.params.n, "tile": c.params.tile, "rank": c.params.rank, "fold_k": c.params.fold_k },
             "retarget": format!("{:?}", c.retarget),
-            "jobs": c.state.jobs.len(), "inference_jobs": c.state.mlps.len(), "supply_invariant": c.check_supply_invariant(),
+            "jobs": c.state.jobs.len(), "inference_jobs": c.state.mlps.len(), "supply_invariant": invariant,
             "tensor_programs": c.state.progs.len(), "tiled_jobs": c.state.tiled.len(), "level2_jobs": c.state.l2.len(),
-            "accounts": c.state.accounts.values().filter(|a| a.balance != 0 || a.nonce != 0).count(),
+            "accounts": live_accounts,
             "genesis_hash": hex(&sh.genesis_hash), "version": env!("CARGO_PKG_VERSION"), "reward": amount(base_reward(c.height())),
             "node_time": crate::net::now_secs(),
             // seconds since the last block: a node that is syncing, restarting or stuck shows a large value (a watchdog and the rewards job read it)
@@ -173,7 +246,7 @@ fn workers(sh: &Arc<Shared>, req: &Request) -> Response {
 }
 
 fn blocks(sh: &Arc<Shared>, q: &str) -> Response {
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     let tip = n.chain.height();
     let limit = query_get(q, "limit").and_then(|v| v.parse::<u64>().ok()).unwrap_or(20).clamp(1, 100);
     let start = query_get(q, "from").and_then(|v| v.parse::<u64>().ok()).unwrap_or(tip.saturating_sub(1)).min(tip.saturating_sub(1));
@@ -185,7 +258,7 @@ fn blocks(sh: &Arc<Shared>, q: &str) -> Response {
 }
 
 fn block(sh: &Arc<Shared>, arg: &str) -> Response {
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     let found = if let Ok(h) = arg.parse::<usize>() {
         n.chain.blocks.get(h)
     } else if let Some(hh) = hash_arg(arg) {
@@ -201,7 +274,7 @@ fn block(sh: &Arc<Shared>, arg: &str) -> Response {
 
 fn tx(sh: &Arc<Shared>, arg: &str) -> Response {
     let Some(id) = hash_arg(arg) else { return Response::error(400, "64-character hexadecimal transaction id expected") };
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     for b in n.chain.blocks.iter().rev() {
         if let Some(t) = b.txs.iter().find(|t| t.id() == id) {
             let mut v = tx_json(t);
@@ -224,7 +297,7 @@ fn account(sh: &Arc<Shared>, arg: &str) -> Response {
         Ok(p) => p,
         Err(e) => return Response::error(400, &e),
     };
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     let pending = n.mempool.iter().filter(|t| t.tx.from == pk).count() as u64;
     let nonce = n.chain.state.nonce(&pk);
     let r = n.chain.state.reputation(&pk);
@@ -240,7 +313,7 @@ fn account(sh: &Arc<Shared>, arg: &str) -> Response {
 
 fn job_core(sh: &Arc<Shared>, arg: &str) -> Response {
     let Some(id) = hash_arg(arg) else { return Response::error(400, "64-character hexadecimal job id expected") };
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     if let Some(j) = n.chain.state.jobs.get(&id) {
         let (status, worker) = match &j.status {
             JobStatus::Claimed { worker, .. } => ("claimed".to_string(), Some(*worker)),
@@ -330,8 +403,8 @@ fn ev_json(e: &crate::index::Event) -> Value {
 /// Per-day totals (UTC days), newest first. `days` <= 366.
 fn stats_daily(sh: &Arc<Shared>, q: &str) -> Response {
     let days = query_get(q, "days").and_then(|v| v.parse::<usize>().ok()).unwrap_or(30).clamp(1, 366);
-    let n = sh.node.lock().unwrap();
-    let mut ix = sh.index.lock().unwrap();
+    let n = sh.node.relock();
+    let mut ix = sh.index.relock();
     ix.sync(&n.chain);
     let rows: Vec<Value> = ix
         .days
@@ -355,8 +428,8 @@ fn stats_daily(sh: &Arc<Shared>, q: &str) -> Response {
 fn events(sh: &Arc<Shared>, q: &str) -> Response {
     let limit = query_get(q, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
     let what: Vec<&str> = query_get(q, "what").unwrap_or("").split(',').filter(|s| !s.is_empty()).collect();
-    let n = sh.node.lock().unwrap();
-    let mut ix = sh.index.lock().unwrap();
+    let n = sh.node.relock();
+    let mut ix = sh.index.relock();
     ix.sync(&n.chain);
     let rows: Vec<Value> = ix
         .recent
@@ -382,8 +455,8 @@ fn job(sh: &Arc<Shared>, arg: &str) -> Response {
     }
     let Ok(mut v) = serde_json::from_slice::<Value>(&r.body) else { return r };
     if let Some(id) = hash_arg(arg) {
-        let n = sh.node.lock().unwrap();
-        let mut ix = sh.index.lock().unwrap();
+        let n = sh.node.relock();
+        let mut ix = sh.index.relock();
         ix.sync(&n.chain);
         if let Some(evs) = ix.jobs.get(&id) {
             if let Some(first) = evs.iter().find(|e| e.what == "submitted") {
@@ -420,8 +493,8 @@ fn jobs(sh: &Arc<Shared>, q: &str) -> Response {
     let status_f = query_get(q, "status").filter(|k| !k.is_empty());
     let limit = query_get(q, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
     let offset = query_get(q, "offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    let n = sh.node.lock().unwrap();
-    let mut ix = sh.index.lock().unwrap();
+    let n = sh.node.relock();
+    let mut ix = sh.index.relock();
     ix.sync(&n.chain);
     let st = &n.chain.state;
     let mut rows: Vec<(u64, Value)> = Vec::new();
@@ -494,7 +567,7 @@ fn jobs(sh: &Arc<Shared>, q: &str) -> Response {
 /// Who mined the last `window` blocks (<= 20,000): blocks, share, blocks that carried paid work, reward at the base rate.
 fn miners(sh: &Arc<Shared>, q: &str) -> Response {
     let window = query_get(q, "window").and_then(|v| v.parse::<usize>().ok()).unwrap_or(1000).clamp(1, 20_000);
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     let mut by: std::collections::HashMap<PubKey, (u64, u64, u64, u64)> = std::collections::HashMap::new(); // blocks, useful, last height, reward
     let mut total = 0u64;
     for b in n.chain.blocks.iter().rev().take(window) {
@@ -522,7 +595,7 @@ fn miners(sh: &Arc<Shared>, q: &str) -> Response {
 /// Largest balances.
 fn accounts(sh: &Arc<Shared>, q: &str) -> Response {
     let limit = query_get(q, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(50).clamp(1, 200);
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     let st = &n.chain.state;
     let mut rows: Vec<(&PubKey, u64, u64)> = st.accounts.iter().filter(|(_, a)| a.balance > 0).map(|(k, a)| (k, a.balance, a.nonce)).collect();
     rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
@@ -534,7 +607,7 @@ fn accounts(sh: &Arc<Shared>, q: &str) -> Response {
 /// Compact per-block series for the charts (last `blocks` blocks, <= 1000, oldest first).
 fn chart(sh: &Arc<Shared>, q: &str) -> Response {
     let count = query_get(q, "blocks").and_then(|v| v.parse::<usize>().ok()).unwrap_or(120).clamp(1, 1000);
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     let len = n.chain.blocks.len();
     let from = len.saturating_sub(count);
     let (mut heights, mut times, mut txs, mut classes, mut targets, mut miners) = (vec![], vec![], vec![], vec![], vec![], vec![]);
@@ -568,7 +641,7 @@ fn chart(sh: &Arc<Shared>, q: &str) -> Response {
 /// Resolves what a search box typed: a height, a 64-hex block hash / transaction id / job id, or an address.
 fn search(sh: &Arc<Shared>, q: &str) -> Response {
     let raw = query_get(q, "q").unwrap_or("").trim().to_string();
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     if raw.is_empty() {
         return Response::error(400, "empty query");
     }
@@ -606,7 +679,7 @@ fn address_txs(sh: &Arc<Shared>, arg: &str, q: &str) -> Response {
     };
     let limit = query_get(q, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(25).clamp(1, 100);
     let involves = |t: &SignedTx| t.tx.from == pk || matches!(&t.tx.kind, TxKind::Transfer { to, .. } if *to == pk);
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     let tip = n.chain.height();
     let mut out: Vec<Value> = n
         .mempool
@@ -646,7 +719,7 @@ fn wait_for_block(sh: &Arc<Shared>, q: &str) -> Response {
     let start = Instant::now();
     let resp = loop {
         {
-            let n = sh.node.lock().unwrap();
+            let n = sh.node.relock();
             if n.chain.height() > h || start.elapsed() >= Duration::from_secs(timeout) {
                 break Response::json(200, &json!({ "height": n.chain.height(), "tip": hex(&n.chain.tip_hash()), "timed_out": n.chain.height() <= h }));
             }
@@ -658,7 +731,7 @@ fn wait_for_block(sh: &Arc<Shared>, q: &str) -> Response {
 }
 
 fn mempool(sh: &Arc<Shared>) -> Response {
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     Response::json(200, &json!({ "count": n.mempool.len(), "txs": n.mempool.iter().take(100).map(tx_json).collect::<Vec<_>>() }))
 }
 
@@ -675,16 +748,24 @@ fn post_tx(sh: &Arc<Shared>, body: &[u8]) -> Response {
 /// Answers from the cache when the chain tip has not moved since the same URL was computed: the heavy read routes depend on the chain
 /// only, so a crowd of visitors costs one computation per block. The cache holds at most 128 URLs.
 fn cached(sh: &Arc<Shared>, req: &Request, f: fn(&Arc<Shared>, &str) -> Response) -> Response {
-    let key = format!("{}?{}", req.path, req.query);
-    let tip = sh.node.lock().unwrap().chain.tip_hash();
-    if let Some((t, status, ct, body)) = sh.cache.lock().unwrap().get(&key) {
+    // the key keeps only the parameters the routes know: `?x=1`, `?x=2`... must not each cost a computation
+    const KNOWN: [&str; 9] = ["kind", "status", "limit", "offset", "window", "blocks", "days", "what", "q"];
+    let mut kept: Vec<&str> = req.query.split('&').filter(|kv| kv.split_once('=').map_or(false, |(k, v)| KNOWN.contains(&k) && v.len() <= 64)).collect();
+    kept.sort_unstable();
+    kept.dedup();
+    let key = format!("{}?{}", req.path, kept.join("&"));
+    let tip = sh.node.relock().chain.tip_hash();
+    if let Some((t, status, ct, body)) = sh.cache.relock().get(&key) {
         if *t == tip {
             return Response { status: *status, content_type: ct, body: body.clone() };
         }
     }
-    let r = f(sh, &req.query);
+    if !admitted(&req.peer, true) {
+        return Response::error(429, "too many requests, try again in a moment");
+    }
+    let r = f(sh, &kept.join("&"));
     if r.status == 200 {
-        let mut c = sh.cache.lock().unwrap();
+        let mut c = sh.cache.relock();
         if c.len() >= 128 {
             c.clear();
         }
@@ -694,6 +775,9 @@ fn cached(sh: &Arc<Shared>, req: &Request, f: fn(&Arc<Shared>, &str) -> Response
 }
 
 pub fn route(sh: &Arc<Shared>, req: Request) -> Response {
+    if req.path != "/api/wait" && !admitted(&req.peer, is_heavy(&req.path)) {
+        return Response::error(429, "too many requests, try again in a moment");
+    }
     match req.method.as_str() {
         "GET" => match req.path.as_str() {
             "/" | "/index.html" => Response::html(EXPLORER_HTML),

@@ -97,7 +97,7 @@ pub fn leaf_hash(index: u64, data: &[u8]) -> Hash {
     h("vearl/merkle/leaf/v1", &[&index.to_le_bytes(), data])
 }
 
-fn node(l: &Hash, r: &Hash) -> Hash {
+pub fn node(l: &Hash, r: &Hash) -> Hash {
     h("vearl/merkle/node/v1", &[l, r])
 }
 
@@ -155,6 +155,15 @@ impl MerkleTree {
 
     pub fn root(&self) -> Hash {
         self.levels.last().unwrap()[0]
+    }
+
+    /// Hash of the node `index` at `level` (0 = leaves, `depth()` = root).
+    pub fn at(&self, level: usize, index: usize) -> Hash {
+        self.levels[level][index]
+    }
+
+    pub fn depth(&self) -> usize {
+        self.levels.len() - 1
     }
 
     pub fn proof(&self, mut idx: usize) -> Vec<Hash> {

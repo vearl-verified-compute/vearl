@@ -71,6 +71,7 @@ fn corpus(n: usize, genesis: Hash, rng: &mut StdRng) -> Vec<Msg> {
     let proof = TileProof { ti: 0, tj: 0, a_rows: vec![vec![0; 4]], a_paths: vec![vec![[0; 32]]], b_cols: vec![], b_paths: vec![] };
     let block = Block { header: hdr.clone(), proof: proof.clone(), txs: vec![] };
     let tx = SignedTx { tx: Tx { from: pk, nonce: 0, fee: 0, kind: TxKind::Transfer { to: pk, amount: 1 } }, sig: vec![0; 64] };
+    let mk = |kind: TxKind| SignedTx { tx: Tx { from: pk, nonce: 0, fee: 0, kind }, sig: vec![0; 64] };
     vec![
         Msg::Hello { node_id: 1, genesis, height: u64::MAX, work: u128::MAX, listen: Some("127.0.0.1:1".into()) },
         Msg::GetBlocks { from: u64::MAX },
@@ -122,6 +123,31 @@ fn corpus(n: usize, genesis: Hash, rng: &mut StdRng) -> Vec<Msg> {
         Msg::GetOpsBox { job: id, ops: vec![] },
         Msg::GetOpsBox { job: id, ops: vec![0, 1, 2] },
         Msg::OpsBox(vec![BoxedOp { x_dims: (u32::MAX, u32::MAX), x: vec![], z_dims: Some((5, 5)), z: vec![] }]),
+        Msg::GetInfer(id),
+        Msg::GetInferGen(id),
+        Msg::GetInferSpan { job: id, op: 0, lo: 0, len: 1 },
+        Msg::GetInferSpan { job: id, op: u32::MAX, lo: u64::MAX, len: u64::MAX },
+        Msg::GetInferSpan { job: id, op: 0, lo: u64::MAX, len: 2 },
+        Msg::InferGen(crate::infer::GenClaim { tokens: vec![u32::MAX; 40], steps_root: id }),
+        Msg::InferInfo { status: "x".repeat(300), root: None, tokens: u32::MAX, model: id, workers: vec![pk; 50], gen: u32::MAX, eos: Some(u32::MAX) },
+        Msg::InferSpan(crate::infer::Opening::Tensor { src: u32::MAX, tensor_root: id, trace_path: vec![id; 70], chunks: vec![crate::infer::ChunkOpen { index: u32::MAX, vals: vec![1; 5], path: vec![[0; 32]; 70] }] }),
+        Msg::InferSpan(crate::infer::Opening::Weight { mat: u32::MAX, row: u32::MAX, m: u16::MAX, s: u8::MAX, data: vec![127; 9], path: vec![id; 70] }),
+        Msg::InferSpan(crate::infer::Opening::Table { id: u32::MAX, chunks: vec![crate::infer::ChunkOpen { index: u32::MAX, vals: vec![1; 5], path: vec![[0; 32]; 70] }] }),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::SubmitGen { model: id, tokens: vec![u32::MAX; 64], new: u32::MAX, eos: Some(0), k: u8::MAX, escrow: u64::MAX, deadline: u64::MAX }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::SubmitSample { model: id, tokens: vec![1; 8], new: u32::MAX, eos: None, sampling: crate::infer::Sampling { top_k: u16::MAX, unit: 0 }, k: 2, escrow: u64::MAX, deadline: u64::MAX }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::SettleGen { job: id, claim: crate::infer::GenClaim { tokens: vec![u32::MAX; 4], steps_root: id } }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Submit { model: id, tokens: vec![], k: 0, escrow: u64::MAX, deadline: 0 }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Hold { model: id, bond: u64::MAX }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Unhold { amount: u64::MAX }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Draw { job: id }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Move { job: id, mv: crate::infer::Move::Chunk(vec![i16::MAX; 33]) }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Move { job: id, mv: crate::infer::Move::Gen(crate::infer::GenClaim { tokens: vec![0; 9], steps_root: id }) }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Move { job: id, mv: crate::infer::Move::Argmax { leaf: id, path: vec![id; 70], row: crate::infer::Opening::Table { id: 0, chunks: vec![] } } }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Challenge { job: id, root: id }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Commit { job: id, c: id }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Reveal { job: id, root: id, salt: id }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Close { job: id }))),
+        Msg::NewTx(mk(TxKind::Infer(crate::inferjob::InferTx::Settle { job: id }))),
     ]
 }
 

@@ -29,3 +29,9 @@ deploy/**/*.password
 
 # the launch film of the home page: 25-50 MB each, published on the site only (deploy/deploy-site.sh), not in the repository
 site/assets/film/*.mp4
+
+# Testnet 2 private site address (the secret is in the path)
+deploy/private-t2/token.txt
+
+# the Testnet 2 launch film: published on the site only
+site-t2/assets/film/*.mp4

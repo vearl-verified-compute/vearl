@@ -52,8 +52,22 @@ fn reason(s: u16) -> &'static str {
     }
 }
 
+/// The whole request (head and body) must have arrived within this time: a read timeout alone lets a client that sends one byte every few seconds
+/// keep a connection (and one of the MAX_CONNS places) for hours.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
+
+/// Reads from the stream, never waiting beyond the deadline of the whole request.
+fn read_by(stream: &mut TcpStream, buf: &mut [u8], deadline: std::time::Instant) -> io::Result<usize> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "request too slow"));
+    }
+    stream.set_read_timeout(Some(left.min(Duration::from_secs(5))))?;
+    stream.read(buf)
+}
+
 pub fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let deadline = std::time::Instant::now() + REQUEST_DEADLINE;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let tcp_peer = stream.peer_addr().ok().map(|a| a.ip());
     let mut peer = tcp_peer.map(|a| a.to_string()).unwrap_or_default();
@@ -66,7 +80,7 @@ pub fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
         if buf.len() > MAX_HEADER {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "headers too long"));
         }
-        let n = stream.read(&mut chunk)?;
+        let n = read_by(stream, &mut chunk, deadline)?;
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"));
         }
@@ -103,7 +117,7 @@ pub fn read_request(stream: &mut TcpStream) -> io::Result<Request> {
     }
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < content_length {
-        let n = stream.read(&mut chunk)?;
+        let n = read_by(stream, &mut chunk, deadline)?;
         if n == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "incomplete body"));
         }
@@ -154,6 +168,14 @@ where
             active.fetch_add(1, Ordering::SeqCst);
             let (h, a) = (handler.clone(), active.clone());
             thread::spawn(move || {
+                // the place is given back even if the handler panics (otherwise 64 bad requests would leave the server "busy" for good)
+                struct Place(Arc<AtomicUsize>);
+                impl Drop for Place {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _place = Place(a);
                 let mut head_only = false;
                 let resp = match read_request(&mut s) {
                     Ok(mut req) => {
@@ -166,7 +188,6 @@ where
                     Err(e) => Response::error(if e.to_string().contains("too") { 413 } else { 400 }, &e.to_string()),
                 };
                 let _ = write_response_ex(&mut s, &resp, head_only);
-                a.fetch_sub(1, Ordering::SeqCst);
             });
         }
     });

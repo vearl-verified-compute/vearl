@@ -9,6 +9,7 @@
 //! Assumptions: the pool runs a full node (process `vearl-pool`); the pool's work is Native Work (paid jobs
 //! stay reserved for solo workers); the pool key is a hot key; UNAUDITED PROTOTYPE, testnet without value.
 //! Locks: `Inner` (accounting/sessions) and `Shared.node` are NEVER held at the same time.
+use crate::relock::Relock;
 use crate::chain::*;
 use crate::crypto::*;
 use crate::httpmini::{self, Request, Response};
@@ -641,13 +642,13 @@ impl Pool {
         if let Some(h) = &cfg.http {
             let p = pool.clone();
             let bound = httpmini::serve(h, move |req| p.http(req)).map_err(|e| format!("HTTP {h}: {e}"))?;
-            *pool.http_addr.lock().unwrap() = Some(bound);
+            *pool.http_addr.relock() = Some(bound);
         }
         Ok(pool)
     }
 
     pub fn local_addr(&self) -> String {
-        self.addr.lock().unwrap().clone()
+        self.addr.relock().clone()
     }
 
     pub fn address(&self) -> String {
@@ -659,10 +660,10 @@ impl Pool {
         self.save_state(true);
         let a = self.local_addr();
         let _ = TcpStream::connect(a);
-        if let Some(a) = self.solo_addr.lock().unwrap().clone() {
+        if let Some(a) = self.solo_addr.relock().clone() {
             let _ = TcpStream::connect(a);
         }
-        let writers: Vec<_> = self.inner.lock().unwrap().sess.values().map(|s| s.writer.clone()).collect();
+        let writers: Vec<_> = self.inner.relock().sess.values().map(|s| s.writer.clone()).collect();
         for w in writers {
             if let Ok(s) = w.lock() {
                 let _ = s.shutdown(Shutdown::Both);
@@ -677,16 +678,16 @@ impl Pool {
     }
 
     pub fn ledger_snapshot<R>(&self, f: impl FnOnce(&Ledger) -> R) -> R {
-        f(&self.inner.lock().unwrap().ledger)
+        f(&self.inner.relock().ledger)
     }
 
     pub fn counters(&self) -> Counters {
-        self.inner.lock().unwrap().c.clone()
+        self.inner.relock().c.clone()
     }
 
     pub fn save_state(&self, force: bool) {
         let Some(d) = &self.cfg.data_dir else { return };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.relock();
         if !(g.dirty || force) {
             return;
         }
@@ -703,7 +704,7 @@ impl Pool {
 
     fn make_job(&self, seq: u64) -> Result<Arc<Job>, String> {
         let (tpl, txs, ts) = {
-            let mut n = self.sh.node.lock().unwrap();
+            let mut n = self.sh.node.relock();
             let ts = now_secs().max(n.chain.tip_ts() + 1);
             if ts > now_secs() + MAX_FUTURE - 5 {
                 return Err("clock: the last block is too close to the future limit".into());
@@ -751,7 +752,7 @@ impl Pool {
     fn install_job(&self, job: Arc<Job>, clean: bool) {
         let mut out: Vec<(Arc<Mutex<TcpStream>>, String)> = vec![];
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.relock();
             if clean {
                 let old: Vec<Arc<Job>> = g.cur.drain(..).collect();
                 let now = Instant::now();
@@ -791,18 +792,18 @@ impl Pool {
     fn job_loop(self: Arc<Self>) {
         while !self.stop.load(Ordering::SeqCst) {
             let (tip, fp) = {
-                let n = self.sh.node.lock().unwrap();
+                let n = self.sh.node.relock();
                 (n.chain.tip_hash(), (n.mempool.len(), n.mempool.last().map(|t| t.id())))
             };
             let (cur_tip, age, last_fp, have) = {
-                let g = self.inner.lock().unwrap();
+                let g = self.inner.relock();
                 (g.tip, g.last_job.elapsed(), g.last_fp, !g.cur.is_empty())
             };
             let new_tip = tip != cur_tip || !have;
             let refresh = new_tip || age >= Duration::from_secs(self.cfg.refresh_secs) || (fp != last_fp && age >= Duration::from_secs(5));
             if refresh {
                 let seq = {
-                    let mut g = self.inner.lock().unwrap();
+                    let mut g = self.inner.relock();
                     g.seq += 1;
                     g.seq
                 };
@@ -811,7 +812,7 @@ impl Pool {
                         if new_tip {
                             self.log(&format!("new job (block {}, target {}, parent {})", job.tpl.height, u64hex(job.tpl.target), &hex(&job.tpl.prev)[..8]));
                         }
-                        self.inner.lock().unwrap().last_fp = fp;
+                        self.inner.relock().last_fp = fp;
                         self.install_job(job, new_tip);
                     }
                     Err(e) => {
@@ -820,9 +821,9 @@ impl Pool {
                     }
                 }
             }
-            let due = self.inner.lock().unwrap().last_maint.elapsed() >= Duration::from_secs(2);
+            let due = self.inner.relock().last_maint.elapsed() >= Duration::from_secs(2);
             if due {
-                self.inner.lock().unwrap().last_maint = Instant::now();
+                self.inner.relock().last_maint = Instant::now();
                 self.maintenance();
             }
             thread::sleep(Duration::from_millis(100));
@@ -835,7 +836,7 @@ impl Pool {
         self.retarget_all();
         self.confirm_blocks();
         let (pay_due, save_due) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.relock();
             let now = Instant::now();
             g.grace.retain(|(_, t)| now.duration_since(*t) < Duration::from_secs(self.cfg.stale_grace_secs));
             let live: HashSet<u64> = g.cur.iter().map(|j| j.seq).chain(g.grace.iter().map(|(j, _)| j.seq)).collect();
@@ -851,7 +852,7 @@ impl Pool {
         self.reconcile_payouts();
         self.points_tick();
         if pay_due {
-            self.inner.lock().unwrap().last_payout = Instant::now();
+            self.inner.relock().last_payout = Instant::now();
             self.run_payouts();
         }
         if save_due {
@@ -865,7 +866,7 @@ impl Pool {
         }
         let mut notes: Vec<(Arc<Mutex<TcpStream>>, String)> = vec![];
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.relock();
             let Some(job) = g.cur.last().cloned() else { return };
             let net = job.tpl.target;
             let now = Instant::now();
@@ -897,17 +898,17 @@ impl Pool {
 
     fn confirm_blocks(&self) {
         let pending: Vec<(u64, Hash)> = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.relock();
             g.ledger.blocks.iter().filter(|b| b.status == BlockStatus::Pending).map(|b| (b.height, b.hash)).collect()
         };
         if pending.is_empty() {
             return;
         }
         let (len, hashes): (u64, Vec<Option<Hash>>) = {
-            let n = self.sh.node.lock().unwrap();
+            let n = self.sh.node.relock();
             (n.chain.height(), pending.iter().map(|(h, _)| n.chain.blocks.get(*h as usize).map(|b| b.header.hash())).collect())
         };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.relock();
         for ((h, hash), onchain) in pending.iter().zip(hashes) {
             let Some(i) = g.ledger.blocks.iter().position(|b| b.height == *h && b.hash == *hash && b.status == BlockStatus::Pending) else { continue };
             match onchain {
@@ -939,17 +940,17 @@ impl Pool {
 
     /// Follows the transfers in flight: included (pool nonce passed), final after `confirmations` blocks, or lost (resubmitted).
     fn reconcile_payouts(&self) {
-        let has_flight = !self.inner.lock().unwrap().ledger.in_flight.is_empty();
+        let has_flight = !self.inner.relock().ledger.in_flight.is_empty();
         if !has_flight {
             return;
         }
         let (chain_nonce, len, mempool_ids): (u64, u64, HashSet<Hash>) = {
-            let n = self.sh.node.lock().unwrap();
+            let n = self.sh.node.relock();
             (n.chain.state.nonce(&self.pk), n.chain.height(), n.mempool.iter().map(|t| t.id()).collect())
         };
         let mut resend: Vec<SignedTx> = vec![];
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.relock();
             let mut done: Vec<usize> = vec![];
             let now = now_secs();
             for (i, f) in g.ledger.in_flight.iter_mut().enumerate() {
@@ -982,13 +983,13 @@ impl Pool {
     }
 
     fn run_payouts(&self) {
-        let (chain_nonce, balance, pending_own) = {
-            let n = self.sh.node.lock().unwrap();
-            (n.chain.state.nonce(&self.pk), n.chain.state.balance(&self.pk), n.mempool.iter().filter(|t| t.tx.from == self.pk).count() as u64)
+        let (chain_nonce, balance, pending_own, chain_id) = {
+            let n = self.sh.node.relock();
+            (n.chain.state.nonce(&self.pk), n.chain.state.balance(&self.pk), n.mempool.iter().filter(|t| t.tx.from == self.pk).count() as u64, n.chain.state.chain_id)
         };
         let mut sends: Vec<SignedTx> = vec![];
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.relock();
             // transfers in flight are not yet debited from the chain; those included but not yet final already are
             let unspent_flight: u64 = g.ledger.in_flight.iter().filter(|f| f.nonce >= chain_nonce).map(|f| f.amount).sum();
             let mut available = balance.saturating_sub(unspent_flight);
@@ -1007,7 +1008,7 @@ impl Pool {
                     g.ledger.balances.remove(&a);
                     continue;
                 }
-                let tx = SignedTx::new(Tx { from: self.pk, nonce: next_nonce, fee: 0, kind: TxKind::Transfer { to, amount } }, &self.sk);
+                let tx = SignedTx::new_on(&chain_id, Tx { from: self.pk, nonce: next_nonce, fee: 0, kind: TxKind::Transfer { to, amount } }, &self.sk);
                 g.ledger.balances.remove(&a);
                 g.ledger.in_flight.push(InFlight { nonce: next_nonce, tx: tx.clone(), to: a, amount, included: None });
                 g.dirty = true;
@@ -1065,7 +1066,7 @@ impl Pool {
         let writer = Arc::new(Mutex::new(wr));
         let cid = self.next_conn.fetch_add(1, Ordering::SeqCst);
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.relock();
             let now = Instant::now();
             if !ip.is_loopback() && g.banned.get(&ip).map_or(false, |t| now.duration_since(*t) < Duration::from_secs(600)) {
                 drop(g);
@@ -1107,7 +1108,7 @@ impl Pool {
             );
         }
         self.conn_loop(cid, stream, &writer);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.relock();
         if let Some(s) = g.sess.remove(&cid) {
             if s.login.is_some() {
                 g.slots.remove(&s.slot);
@@ -1165,7 +1166,7 @@ impl Pool {
             if method == "login" && reply.get("result").is_some() {
                 // the worker immediately receives the current job, then the following ones by notification
                 let (job, slot, target) = {
-                    let g = self.inner.lock().unwrap();
+                    let g = self.inner.relock();
                     let job = g.cur.last().cloned();
                     let s = g.sess.get(&cid);
                     (job, s.map(|s| s.slot).unwrap_or(0), s.map(|s| s.target).unwrap_or(u64::MAX))
@@ -1196,14 +1197,14 @@ impl Pool {
         let agent: String = p.get("agent").and_then(|x| x.as_str()).unwrap_or("").chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(64).collect();
         let rate = p.get("sigma_rate").and_then(|x| x.as_f64());
         let (net, tiles) = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.relock();
             match g.cur.last() {
                 Some(j) => (j.tpl.target, j.tpl.params.tiles()),
                 None => (u64::MAX / 2048, 64),
             }
         };
         let target = self.initial_target(net, tiles, rate);
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.relock();
         if g.sess.get(&cid).map_or(true, |s| s.login.is_some()) {
             return Err(err(E_BAD_REQUEST, "already logged in"));
         }
@@ -1242,7 +1243,7 @@ impl Pool {
     /// in x4 steps (a GPU starting from a small CPU's target would flood the pool for about fifteen seconds).
     fn m_hint(&self, cid: u64, p: &Value) -> Result<Value, (i32, String)> {
         let rate = p.get("sigma_rate").and_then(|x| x.as_f64()).filter(|r| r.is_finite() && *r > 0.0).ok_or_else(|| err(E_BAD_REQUEST, "sigma_rate: positive number"))?;
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.relock();
         let (net, tiles) = g.cur.last().map_or((u64::MAX / 2048, 64), |j| (j.tpl.target, j.tpl.params.tiles()));
         let new = self.initial_target(net, tiles, Some(rate));
         let now = Instant::now();
@@ -1268,7 +1269,7 @@ impl Pool {
 
     fn m_stats(&self, cid: u64) -> Result<Value, (i32, String)> {
         let (mut v, addr) = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.relock();
             let s = g.sess.get(&cid).ok_or_else(|| err(E_BAD_REQUEST, "gone"))?;
             let l = s.login.as_ref().ok_or_else(|| err(E_UNAUTHORIZED, "login first"))?;
             let bal = g.ledger.balances.get(&l.idx).copied().unwrap_or(0);
@@ -1286,7 +1287,7 @@ impl Pool {
         let tj = p.get("tj").and_then(|x| x.as_u64()).ok_or_else(|| err(E_BAD_REQUEST, "tj required"))?;
         // phase 1 (lock): authorisation, rate, job, nonce range, duplicate
         let (job, grace, login, targets, _ip) = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.relock();
             let now = Instant::now();
             let (slot, target, prev, ip, login, limited) = {
                 let s = g.sess.get_mut(&cid).ok_or_else(|| err(E_BAD_REQUEST, "gone"))?;
@@ -1359,7 +1360,7 @@ impl Pool {
         cands.retain(|t| meets_target(&jp, *t));
         let credited = cands.into_iter().min().or(is_block.then_some(job.tpl.target));
         let Some(credited) = credited else {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.relock();
             g.c.rejected_low += 1;
             if let Some(s) = g.sess.get_mut(&cid) {
                 s.rejected += 1;
@@ -1376,7 +1377,7 @@ impl Pool {
         let w = share_weight(credited);
         let need = (share_weight(job.tpl.target) as f64 * self.cfg.pplns_n) as u128;
         {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.relock();
             let ep = now_secs() / self.cfg.points_epoch_secs.max(1);
             if g.ledger.epochs.get(&ep).map_or(0, |e| e.records.len()) >= self.cfg.max_epoch_shares {
                 // the ledger of this hour is full: memory and the document stay bounded whatever a hostile client does
@@ -1428,7 +1429,7 @@ impl Pool {
         let proof = build_proof(&job.tpl.cm, ti as usize, tj as usize, &job.tpl.params);
         match submit_block(&self.sh, Block { header, proof, txs: job.txs.clone() }) {
             Ok(()) => {
-                let mut g = self.inner.lock().unwrap();
+                let mut g = self.inner.relock();
                 let fee_bps = if finder.solo { self.cfg.solo_fee_bps } else { self.cfg.fee_bps };
                 let cut = ((job.reward as u128) * (fee_bps.min(10_000) as u128) / 10_000) as u64;
                 // solo: the whole net reward goes to the miner that found the block; otherwise the PPLNS split of the window
@@ -1460,7 +1461,7 @@ impl Pool {
                 Some(hash)
             }
             Err(e) => {
-                self.inner.lock().unwrap().c.blocks_stale += 1;
+                self.inner.relock().c.blocks_stale += 1;
                 self.log(&format!("block {} refused: {e}", job.tpl.height));
                 None
             }
@@ -1479,10 +1480,10 @@ impl Pool {
 
     pub fn stats_json(&self) -> Value {
         let (len, target, nbal, cnonce) = {
-            let n = self.sh.node.lock().unwrap();
+            let n = self.sh.node.relock();
             (n.chain.height(), n.chain.target, n.chain.state.balance(&self.pk), n.chain.state.nonce(&self.pk))
         };
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.relock();
         let tiles = g.cur.last().map_or(64, |j| j.tpl.params.tiles());
         let logged: Vec<&Session> = g.sess.values().filter(|s| s.login.is_some()).collect();
         let rate: f64 = logged.iter().map(|s| Self::est_rate(&s.recent, s.since.max(Instant::now() - Duration::from_secs(600)), tiles)).sum();
@@ -1512,7 +1513,7 @@ impl Pool {
     }
 
     pub fn miner_json(&self, addr: &PubKey) -> Value {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.relock();
         let tiles = g.cur.last().map_or(64, |j| j.tpl.params.tiles());
         let Some(i) = g.ledger.find(addr) else {
             return json!({"address": address_of(addr), "known": false});
@@ -1541,7 +1542,7 @@ impl Pool {
     }
 
     fn blocks_json(&self) -> Value {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.relock();
         let v: Vec<Value> = g
             .ledger
             .blocks
@@ -1557,7 +1558,7 @@ impl Pool {
     }
 
     fn payments_json(&self) -> Value {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.relock();
         let v: Vec<Value> = g.ledger.payments.iter().rev().take(100).map(|p| json!({"time": p.time, "to": address_of(&g.ledger.addrs[p.to as usize]), "amount": p.amount, "txid": hex(&p.txid)})).collect();
         json!({"payments": v})
     }
@@ -1598,7 +1599,7 @@ impl Pool {
         let secs = self.cfg.points_epoch_secs.max(1);
         let now = now_secs();
         let receipts_due = {
-            let mut g = self.inner.lock().unwrap();
+            let mut g = self.inner.relock();
             if g.last_receipt.elapsed() >= Duration::from_secs(self.cfg.receipt_secs.max(1)) {
                 g.last_receipt = Instant::now();
                 true
@@ -1610,7 +1611,7 @@ impl Pool {
             self.send_receipts(now / secs);
         }
         let over: Vec<u64> = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.relock();
             g.ledger.epochs.keys().copied().filter(|e| (e + 1) * secs + self.cfg.points_grace_secs <= now).collect()
         };
         for e in over {
@@ -1622,7 +1623,7 @@ impl Pool {
     fn send_receipts(&self, ep: u64) {
         let mut out: Vec<(Arc<Mutex<TcpStream>>, Value)> = vec![];
         {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.relock();
             let Some(er) = g.ledger.epochs.get(&ep) else { return };
             let now = now_secs();
             for s in g.sess.values() {
@@ -1640,13 +1641,13 @@ impl Pool {
     /// Signs and stores the document of a finished epoch, then forgets its details (they are in the document and the share list).
     fn close_epoch(&self, e: u64) {
         let (rec, prev) = {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.relock();
             (g.ledger.epochs.get(&e).cloned(), g.ledger.last_doc)
         };
         let Some(mut rec) = rec else { return };
         {
             // only the blocks that are still on the main chain (same height and hash), or too recent to be decided, are listed
-            let n = self.sh.node.lock().unwrap();
+            let n = self.sh.node.relock();
             rec.blocks.retain(|(bh, bhash, _)| n.chain.blocks.get(*bh as usize).map_or(true, |b| b.header.hash() == *bhash));
         }
         self.send_receipts(e); // final figures, before the epoch disappears
@@ -1665,7 +1666,7 @@ impl Pool {
             blocks: rec.blocks.len() as u64,
             miners: doc["miners"].as_array().map_or(0, |a| a.len() as u64),
         };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.relock();
         g.ledger.epochs.remove(&e);
         g.ledger.last_doc = Some((e, dh));
         g.ep_agg.insert(e, agg_of(&doc));
@@ -1677,7 +1678,7 @@ impl Pool {
 
     fn store_closed(&self, e: u64, doc: &Value, recs: &[ShareRec]) -> Result<(), String> {
         let Some(dir) = self.points_dir() else {
-            self.inner.lock().unwrap().mem_closed.insert(e, (doc.clone(), recs.to_vec()));
+            self.inner.relock().mem_closed.insert(e, (doc.clone(), recs.to_vec()));
             return Ok(());
         };
         std::fs::create_dir_all(&dir).map_err(|x| format!("{}: {x}", dir.display()))?;
@@ -1695,14 +1696,14 @@ impl Pool {
     fn load_doc(&self, e: u64) -> Option<Value> {
         match self.points_dir() {
             Some(d) => serde_json::from_slice(&std::fs::read(d.join(format!("epoch-{e}.json"))).ok()?).ok(),
-            None => self.inner.lock().unwrap().mem_closed.get(&e).map(|(d, _)| d.clone()),
+            None => self.inner.relock().mem_closed.get(&e).map(|(d, _)| d.clone()),
         }
     }
 
     fn load_records(&self, e: u64) -> Option<Vec<ShareRec>> {
         match self.points_dir() {
             Some(d) => bincode::deserialize(&std::fs::read(d.join(format!("shares-{e}.bin"))).ok()?).ok(),
-            None => self.inner.lock().unwrap().mem_closed.get(&e).map(|(_, r)| r.clone()),
+            None => self.inner.relock().mem_closed.get(&e).map(|(_, r)| r.clone()),
         }
     }
 
@@ -1720,7 +1721,7 @@ impl Pool {
     fn load_closed_index(&self) {
         let Some(dir) = self.points_dir() else { return };
         let Ok(rd) = std::fs::read_dir(&dir) else { return };
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.relock();
         for f in rd.flatten() {
             let name = f.file_name().to_string_lossy().to_string();
             let Some(e) = name.strip_prefix("epoch-").and_then(|x| x.strip_suffix(".json")).and_then(|x| x.parse::<u64>().ok()) else { continue };
@@ -1736,7 +1737,7 @@ impl Pool {
         let parts: Vec<&str> = rest.split('/').collect();
         match parts.as_slice() {
             ["index"] => {
-                let g = self.inner.lock().unwrap();
+                let g = self.inner.relock();
                 let epochs: Vec<Value> = g
                     .closed
                     .iter()
@@ -1766,14 +1767,14 @@ impl Pool {
             },
             ["share", e, i] => {
                 let (Some(e), Some(i)) = (e.parse::<u64>().ok(), i.parse::<usize>().ok()) else { return Response::error(400, "epoch and index expected") };
-                let cached = self.tree_cache.lock().unwrap().iter().find(|(ce, _, _)| *ce == e).map(|(_, r, t)| (r.clone(), t.clone()));
+                let cached = self.tree_cache.relock().iter().find(|(ce, _, _)| *ce == e).map(|(_, r, t)| (r.clone(), t.clone()));
                 let (recs, tree) = match cached {
                     Some(x) => x,
                     None => {
                         let Some(r) = self.load_records(e) else { return Response::error(404, "no such published epoch") };
                         let t = Arc::new(shares_tree(&r));
                         let r = Arc::new(r);
-                        let mut c = self.tree_cache.lock().unwrap();
+                        let mut c = self.tree_cache.relock();
                         c.push((e, r.clone(), t.clone()));
                         if c.len() > 3 {
                             c.remove(0); // a client alternating between epochs cannot make the pool rebuild a tree on every request
@@ -1813,8 +1814,8 @@ impl Pool {
     /// Points the pool's own blocks earned in each scoring day, by the rule of the rewards program (docs/19 section 3): 1 per block,
     /// more for a block with paid work, more in the first days. Cached until the chain tip changes.
     fn pool_pot(&self) -> BTreeMap<u64, f64> {
-        let tip = self.sh.node.lock().unwrap().chain.tip_hash();
-        if let Some((t, p)) = &self.inner.lock().unwrap().pot_cache {
+        let tip = self.sh.node.relock().chain.tip_hash();
+        if let Some((t, p)) = &self.inner.relock().pot_cache {
             if *t == tip {
                 return p.clone();
             }
@@ -1822,7 +1823,7 @@ impl Pool {
         let start = self.cfg.testnet_start;
         let mut pot: BTreeMap<u64, f64> = BTreeMap::new();
         {
-            let n = self.sh.node.lock().unwrap();
+            let n = self.sh.node.relock();
             for b in n.chain.blocks.iter().filter(|b| b.header.miner == self.pk && b.header.timestamp >= start) {
                 let ts = b.header.timestamp;
                 let useful = !matches!(b.header.class, WorkClass::Native);
@@ -1830,7 +1831,7 @@ impl Pool {
                 *pot.entry((ts - start) / 86400).or_default() += pts;
             }
         }
-        self.inner.lock().unwrap().pot_cache = Some((tip, pot.clone()));
+        self.inner.relock().pot_cache = Some((tip, pot.clone()));
         pot
     }
 
@@ -1838,7 +1839,7 @@ impl Pool {
     fn leaderboard_row(&self, addr: &str) -> Value {
         let Some(path) = &self.cfg.leaderboard_file else { return Value::Null };
         let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else { return Value::Null };
-        let mut cache = self.lb_cache.lock().unwrap();
+        let mut cache = self.lb_cache.relock();
         if cache.as_ref().map_or(true, |(t, _)| *t != modified) {
             let lb = std::fs::metadata(path).ok().filter(|m| m.len() < (64 << 20)).and_then(|_| std::fs::read(path).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
             *cache = lb.map(|v| (modified, v));
@@ -1860,7 +1861,7 @@ impl Pool {
         let (secs, start) = (self.cfg.points_epoch_secs.max(1), self.cfg.testnet_start);
         let (mut tot, mut mine): (BTreeMap<u64, u128>, BTreeMap<u64, u128>) = (BTreeMap::new(), BTreeMap::new());
         {
-            let g = self.inner.lock().unwrap();
+            let g = self.inner.relock();
             for (e, agg) in g.ep_agg.iter().filter(|(e, _)| !g.ledger.epochs.contains_key(e)) {
                 if e * secs < start {
                     continue;

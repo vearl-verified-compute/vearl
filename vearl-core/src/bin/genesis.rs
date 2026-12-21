@@ -1,5 +1,5 @@
 //! vearl-genesis: generates (or checks) the JSON genesis file of a testnet.
-//!   vearl-genesis --network vearl-testnet-1 --preset public --faucet vrl1... [--faucet-amount 1000000] [--alloc vrl1...=500]...
+//!   vearl-genesis --network vearl-testnet-1 --preset public --faucet vrl1... [--faucet-amount 1000000] [--model-entry FILE.json]... [--alloc vrl1...=500]...
 //!                 --launch 2026-10-23T16:00:00Z --hashrate 100000000 [--retarget Asert|Lwma|Ema|Fixed] > genesis.json
 //! vearl-genesis --check genesis.json      (validates the file, prints the summary and the GENESIS HASH)
 //! --preset devnet (default): n = 128, runs fast on CPU (trials, tests). --preset public: n = 1024 (size of the models and jobs), rank 63, fold_k 64.
@@ -71,11 +71,13 @@ fn main() {
     let (mut network, mut faucet, mut famount, mut divisor, mut hashrate, mut ts, mut retarget, mut preset) =
         ("vearl-testnet".to_string(), None, "1000000".to_string(), None::<u64>, None::<u64>, None::<u64>, Retarget::Asert, "devnet".to_string());
     let mut allocs: Vec<(String, String)> = vec![];
+    let mut model_files: Vec<String> = vec![];
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().unwrap_or_else(|| die(&format!("missing value for {a}")));
         match a.as_str() {
             "--network" => network = val(),
+            "--model-entry" => model_files.push(val()),
             "--preset" => preset = val(),
             "--faucet" => faucet = Some(val()),
             "--faucet-amount" => famount = val(),
@@ -94,6 +96,7 @@ fn main() {
                     "Ema" => Retarget::Ema,
                     "Fixed" => Retarget::Fixed,
                     "Asert" => Retarget::Asert,
+                    "AsertRelative" => Retarget::AsertRelative,
                     o => die(&format!("unknown retargeting '{o}'")),
                 }
             }
@@ -126,8 +129,15 @@ fn main() {
         }
         (None, None) => u64::MAX / 2048,
     };
+    let mut models = vec![];
+    for f in &model_files {
+        let e: vearl_core::genesis::ModelJson = serde_json::from_str(&std::fs::read_to_string(f).unwrap_or_else(|e| die(&format!("{f}: {e}")))).unwrap_or_else(|e| die(&format!("{f}: {e}")));
+        let program = bincode::deserialize(&vearl_core::genesis::program_bytes(&e.program).unwrap_or_else(|e| die(&e))).unwrap_or_else(|e| die(&format!("{f}: {e}")));
+        let root = vearl_core::genesis::from_hex(&e.weights_root).unwrap_or_else(|e| die(&e));
+        models.push(vearl_core::inferjob::ModelGenesis { program, weights_root: root.try_into().unwrap_or_else(|_| die("a weights root has 32 bytes")) });
+    }
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let cfg = GenesisConfig { params, alloc, ts: ts.unwrap_or(now), target, timing: Timing::default(), retarget };
+    let cfg = GenesisConfig { params, alloc, ts: ts.unwrap_or(now), target, timing: Timing::default(), retarget, models };
     let json = genesis_to_json(&network, &cfg);
     if let Err(e) = parse_genesis(&json) {
         die(&format!("the generated genesis is invalid: {e}"));

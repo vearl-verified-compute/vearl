@@ -158,10 +158,17 @@ pub struct State {
     pub tiled: BTreeMap<JobId, TiledJob>,
     pub progs: BTreeMap<JobId, ProgJob>,
     pub l2: BTreeMap<JobId, crate::l2::L2Job>,
+    /// Large-model inference (inferjob.rs): registered models, executors with their free bond, jobs, and the hashes of the last blocks (the draw seed).
+    pub models: BTreeMap<Hash, crate::inferjob::ModelRec>,
+    pub holders: BTreeMap<PubKey, crate::inferjob::Holder>,
+    pub infer: BTreeMap<JobId, crate::inferjob::InferJob>,
+    pub hashes: BTreeMap<u64, Hash>,
     pub rep: BTreeMap<PubKey, Reputation>,
     pub timing: Timing,
     pub minted: u64,
     pub burned: u64,
+    /// Chain identifier = genesis hash (all zero for a bare `State::default()`): part of every signed transaction message.
+    pub chain_id: Hash,
 }
 
 impl State {
@@ -260,12 +267,23 @@ impl State {
                     }
             })
             .sum();
-        bal + held + self.mlp_held() + self.tiled_held() + self.prog_held() + self.l2_held()
+        bal + held + self.mlp_held() + self.tiled_held() + self.prog_held() + self.l2_held() + self.infer_held()
     }
 
+    /// Applies a transaction. A PANIC inside (an arithmetic overflow nobody foresaw, an index out of range: the release build keeps `overflow-checks`) is turned
+    /// into a refusal of the transaction. Every node does the same, so a block that carries such a transaction is refused by all of them alike (no split), and
+    /// it cannot take a node down, nor leave a reorganisation half done (`Chain::try_reorg` rewinds first, then validates the candidate). On a refusal the
+    /// state may be half modified: every caller applies on a copy it throws away on error.
     pub fn apply_tx(&mut self, stx: &SignedTx, height: u64, ts: u64, miner: &PubKey, p: &WorkParams) -> Result<(), String> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.apply_tx_inner(stx, height, ts, miner, p))) {
+            Ok(r) => r,
+            Err(_) => Err("internal error while applying the transaction (refused)".into()),
+        }
+    }
+
+    fn apply_tx_inner(&mut self, stx: &SignedTx, height: u64, ts: u64, miner: &PubKey, p: &WorkParams) -> Result<(), String> {
         let tx = &stx.tx;
-        let msg = bincode::serialize(tx).map_err(|e| e.to_string())?;
+        let msg = crate::types::tx_message(&self.chain_id, tx);
         if !verify_sig(&tx.from, &msg, &stx.sig) {
             return Err("bad signature".into());
         }
@@ -447,6 +465,7 @@ impl State {
             }
             TxKind::Prog(m) => self.apply_prog(&tx.from, tx.nonce, m, height, ts, p)?,
             TxKind::L2(m) => self.apply_l2(&tx.from, tx.nonce, m, height, ts, p)?,
+            TxKind::Infer(m) => self.apply_infer(&tx.from, tx.nonce, m, height, ts)?,
             TxKind::Tiled(m) => self.apply_tiled(&tx.from, tx.nonce, m, height, ts, p)?,
             TxKind::Mlp(m) => self.apply_mlp(&tx.from, tx.nonce, m, height, ts, p)?,
             TxKind::Settle { job_id } => {

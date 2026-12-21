@@ -8,6 +8,7 @@
 //!            [--fixed-share-target HEX16]   (tests: disables vardiff)
 //!            [--testnet-start 2026-10-23T16:00:00Z] [--leaderboard leaderboard.json]   (points shown to the miners, docs/16 section 13.6)
 //! The pool wallet receives the block rewards and signs the payouts: DEDICATED wallet, with few funds of its own.
+use vearl_core::relock::Relock;
 use ed25519_dalek::SigningKey;
 use vearl_core::api::spawn_api;
 use vearl_core::chain::devnet_genesis;
@@ -133,10 +134,10 @@ fn main() {
     }
     let pool = Pool::start(cfg.clone(), handle.shared.clone(), sk).unwrap_or_else(|e| die(&e));
     eprintln!("[pool] pool address {}; workers on {}; fee {} %; PPLNS x{}; {} confirmations", pool.address(), pool.local_addr(), cfg.fee_bps as f64 / 100.0, cfg.pplns_n, cfg.confirmations);
-    if let Some(a) = pool.solo_addr.lock().unwrap().clone() {
+    if let Some(a) = pool.solo_addr.relock().clone() {
         eprintln!("[pool] SOLO workers on {a}; fee {} %", cfg.solo_fee_bps as f64 / 100.0);
     }
-    if let Some(h) = pool.http_addr.lock().unwrap().clone() {
+    if let Some(h) = pool.http_addr.relock().clone() {
         eprintln!("[pool] statistics on http://{h}/");
     }
     if !cfg.listen.starts_with("127.") && !cfg.listen.starts_with("[::1]") {

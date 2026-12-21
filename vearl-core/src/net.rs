@@ -3,6 +3,7 @@
 //!
 //! Encrypted/authenticated Noise XX channel (see secure.rs), pinnable peer keys, admission limits per IP and
 //! per /16, misbehaviour scoring. Not provided: real Sybil defence, robust discovery, NAT traversal.
+use crate::relock::Relock;
 use crate::chain::*;
 use crate::crypto::*;
 use crate::types::*;
@@ -16,7 +17,7 @@ use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -39,6 +40,81 @@ const MAX_CONN_PER_IP: usize = 16;
 // Limits of this process (`set_inbound_limits`: the node's --max-inbound, --max-per-ip, --max-per-subnet, --max-conns). The defaults are the
 // constants above. They bound the PEERS (nodes that exchange blocks): a public seed raises them. Wallets and command-line tools are not peers:
 // they are bounded by the two connection limits only, so that a wallet on an address that already hosts two nodes is no longer refused.
+/// Bytes of replies that ONE connection may have queued for sending (the peer or the client has not read them yet) and that ALL the connections may hold
+/// together. Before, the queue was bounded by a COUNT of messages (512): 512 requests for an 8 MiB link test, or for 64 blocks, sent by a client that never
+/// reads, held gigabytes of RAM (audit 2026-12). Beyond the first limit the connection is closed, beyond the second the request is answered "busy".
+const OUT_QUEUE_MAX: usize = 32 << 20;
+const OUT_TOTAL_MAX: usize = 192 << 20;
+static OUT_TOTAL: AtomicUsize = AtomicUsize::new(0);
+/// Blocks held in memory while a competing chain is downloaded (they are only validated at the end): about 42 KB each for the native work.
+const FORK_MAX_BLOCKS: usize = 8192;
+
+/// Bytes of replies queued, node-wide, for connections that have not read them yet.
+pub fn out_queued_bytes() -> usize {
+    OUT_TOTAL.load(Ordering::SeqCst)
+}
+
+/// Gives `n` bytes back to a connection's queue counter and to the node-wide one (never below zero).
+fn out_release(queued: &AtomicUsize, n: usize) {
+    if let Ok(prev) = queued.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(n))) {
+        let d = prev.min(n);
+        let _ = OUT_TOTAL.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v.saturating_sub(d)));
+    }
+}
+
+/// Queues a reply for a connection. `Err(true)`: this connection holds too much unread data (close it); `Err(false)`: the node as a whole does (refuse
+/// this request, keep the connection); the reply is dropped in both cases.
+fn queue_reply(tx: &SyncSender<Msg>, queued: &AtomicUsize, m: Msg) -> Result<(), bool> {
+    let w = codec().serialized_size(&m).map_or(usize::MAX / 4, |x| x as usize);
+    if queued.load(Ordering::SeqCst).saturating_add(w) > OUT_QUEUE_MAX {
+        return Err(true);
+    }
+    if OUT_TOTAL.load(Ordering::SeqCst).saturating_add(w) > OUT_TOTAL_MAX {
+        return Err(false);
+    }
+    queued.fetch_add(w, Ordering::SeqCst);
+    OUT_TOTAL.fetch_add(w, Ordering::SeqCst);
+    if tx.try_send(m).is_err() {
+        out_release(queued, w);
+    }
+    Ok(())
+}
+
+/// What a request costs in the token bucket of its connection (100 tokens per second, burst 200): the ones that make the node read the chain, build
+/// matrices or hash a lot cost more than a status request.
+fn msg_cost(m: &Msg) -> f64 {
+    // An audit fetches thousands of chunks on one connection (one request each, answered from memory): those stay at 1. What reads the chain or
+    // rebuilds proofs costs more, and the size of what is sent is bounded separately, in bytes (`queue_reply`).
+    match m {
+        Msg::GetBlocks { .. } | Msg::GetHeaders { .. } => 10.0,
+        Msg::PutJob { .. } | Msg::PutMlp { .. } | Msg::PutTiled { .. } | Msg::PutProg { .. } | Msg::PutProgMore { .. } | Msg::PutModel { .. } | Msg::PutProgRef { .. } | Msg::PutTiledStage { .. } => 3.0,
+        Msg::GetOpsBox { .. } | Msg::GetOpsBoxZ { .. } | Msg::GetAccountProof(_) | Msg::GetProbe { .. } => 2.0,
+        Msg::NewBlock(_) | Msg::PutTiledDone { .. } => 3.0,
+        Msg::NewTx(_) => 2.0,
+        _ => 1.0,
+    }
+}
+
+/// What a message from a PEER costs (same bucket): only the requests that make this node read the chain count more than one.
+fn peer_cost(m: &Msg) -> f64 {
+    match m {
+        Msg::GetBlocks { .. } | Msg::GetHeaders { .. } => 2.0,
+        _ => 1.0,
+    }
+}
+
+/// An address learned from another node (not configured by the operator): a literal `IP:port`, never a name (no DNS lookups on behalf of a stranger), and not
+/// one of the addresses that a node has no business dialing (unspecified, multicast, link-local, which includes the cloud metadata address).
+pub fn learned_addr_ok(a: &str) -> bool {
+    let Ok(sa) = a.parse::<std::net::SocketAddr>() else { return false };
+    let ip = sa.ip();
+    let link_local = match ip {
+        IpAddr::V4(v) => v.is_link_local() || v.is_broadcast(),
+        IpAddr::V6(v) => (v.segments()[0] & 0xffc0) == 0xfe80,
+    };
+    sa.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !link_local
+}
+
 static LIM_IN: AtomicUsize = AtomicUsize::new(MAX_IN);
 static LIM_IP: AtomicUsize = AtomicUsize::new(MAX_PER_IP);
 static LIM_NET: AtomicUsize = AtomicUsize::new(MAX_PER_SUBNET);
@@ -61,7 +137,7 @@ fn note_refusal(why: &str, ip: &IpAddr) {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     COUNT.fetch_add(1, Ordering::SeqCst);
-    let mut last = LAST.lock().unwrap();
+    let mut last = LAST.relock();
     if last.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
         *last = Some(Instant::now());
         eprintln!("[net] refused {} inbound connection(s) in the last seconds (latest: {ip}, {why})", COUNT.swap(0, Ordering::SeqCst));
@@ -77,7 +153,7 @@ struct ConnGuard {
 impl Drop for ConnGuard {
     fn drop(&mut self) {
         self.sh.conns.fetch_sub(1, Ordering::SeqCst);
-        let mut m = self.sh.conn_ips.lock().unwrap();
+        let mut m = self.sh.conn_ips.relock();
         if let Some(c) = m.get_mut(&self.ip) {
             *c -= 1;
             if *c == 0 {
@@ -140,6 +216,15 @@ pub enum Msg {
     GetL2(JobId),
     L2Info { status: String, chunks: u32, escrow_net: u64, root: Option<Hash>, kernel: crate::l2::Kernel },
     GetL2Chunk { job: JobId, chunk: u32 },
+    /// Large-model job (docs/24): `len` values of the output of operation `op` from `lo`, opened against the trace root of the executor.
+    GetInferSpan { job: JobId, op: u32, lo: u64, len: u64 },
+    InferSpan(crate::infer::Opening),
+    /// Generation job: the tokens an executor generated and the root of its steps (they hash to the agreed root: the client checks that).
+    GetInferGen(JobId),
+    InferGen(crate::infer::GenClaim),
+    /// Large-model job: where it stands and, once agreed, the trace root the result is opened against.
+    GetInfer(JobId),
+    InferInfo { status: String, root: Option<Hash>, tokens: u32, model: Hash, workers: Vec<PubKey>, gen: u32, eos: Option<u32> },
     L2ChunkData { out: Vec<u8>, path: Vec<Hash> },
     /// Rest of the weights of a program whose first deposit (`PutProg`) has already been made: avoids messages larger than 16 MiB when
     /// a large network has many weight matrices (n = 1024: 1 MiB each). The weights are appended in order.
@@ -225,6 +310,8 @@ pub const RELAY_MAX_REQ_PUT: usize = 2 * (1 << 20) + (128 << 10);
 const RELAY_MAX_BULK: usize = 16;
 const RELAY_BULK_PER_ROUTE: usize = 4;
 const RELAY_TTL: Duration = Duration::from_secs(60);
+/// Spans of a trace a worker opens at the same time (each hashes a whole tensor).
+const INFER_SPAN_MAX: usize = 4;
 /// Requests a worker answers at the same time on behalf of relay nodes.
 const RELAY_SERVE_MAX: usize = 64;
 
@@ -232,7 +319,7 @@ const RELAY_SERVE_MAX: usize = 64;
 /// that the miner holds in advance, the four requests of the client (`HasModel`, `PutProgRef`, `GetOpsBox`, `GetOp`: see `relay_is_bulk`). Nothing
 /// else that writes (`PutModel` would upload the weights, `NewTx`), nothing that relays again, no other matrix.
 pub fn relay_allowed(m: &Msg) -> bool {
-    matches!(m, Msg::GetL2(_) | Msg::GetL2Chunk { .. } | Msg::GetJob(_) | Msg::GetMlp(_) | Msg::GetProg(_) | Msg::GetTiled(_) | Msg::GetServed(_) | Msg::GetRep(_) | Msg::GetStatus | Msg::HasModel { .. })
+    matches!(m, Msg::GetL2(_) | Msg::GetL2Chunk { .. } | Msg::GetInferSpan { .. } | Msg::GetInferGen(_) | Msg::GetInfer(_) | Msg::GetJob(_) | Msg::GetMlp(_) | Msg::GetProg(_) | Msg::GetTiled(_) | Msg::GetServed(_) | Msg::GetRep(_) | Msg::GetStatus | Msg::HasModel { .. })
         || relay_is_bulk(m)
 }
 
@@ -279,8 +366,15 @@ pub const OPS_BOX_BUDGET_Z: usize = 48 << 20;
 pub const OPS_BOX_Z_MAX_RAW: usize = 64 << 20;
 
 /// Boxes of the requested operations: the same prefix rule as `OpsBox`, with the byte budget of the caller.
+/// The operations a request may name: at least one, each at most once and one that exists. A list of millions of copies of one operation made the worker
+/// box the same megabyte-sized tensor again and again (CPU and memory for a request of a few bytes per operation).
+pub fn ops_list_ok(ops: &[u8], count: usize) -> bool {
+    let mut seen = [false; 256];
+    !ops.is_empty() && ops.len() <= 256 && ops.iter().all(|op| (*op as usize) < count && !std::mem::replace(&mut seen[*op as usize], true))
+}
+
 fn ops_box_items(tensors: &[Vec<i8>], zs: &[Option<Vec<i32>>], ops: &[u8], pn: usize, budget: usize) -> Option<Vec<BoxedOp>> {
-    if ops.is_empty() || ops.iter().any(|op| *op as usize >= zs.len()) {
+    if !ops_list_ok(ops, zs.len()) {
         return None;
     }
     let (mut items, mut bytes) = (vec![], 0usize);
@@ -384,13 +478,13 @@ pub fn fetch_ops(worker: &str, job: JobId, ops: &[u8], n: usize) -> Option<Vec<(
     let mut out = Vec::with_capacity(ops.len());
     while out.len() < ops.len() {
         // compressed reply first (40x or more smaller); a worker or a relay that does not know it is remembered and asked the old way
-        let zip_ok = !NO_ZBOX.lock().unwrap().contains(worker);
+        let zip_ok = !NO_ZBOX.relock().contains(worker);
         let reply = if zip_ok {
             match request_retry_busy(worker, &Msg::GetOpsBoxZ { job, ops: ops[out.len()..].to_vec() }) {
                 Ok(Msg::OpsBoxZ(z)) => unpack_ops_z(&z).map(Msg::OpsBox).ok_or_else(|| ioerr("bad compressed reply")),
                 Ok(Msg::Ack { ok: false, info }) if info.contains("no such operation") => Ok(Msg::Ack { ok: false, info }),
                 Ok(_) | Err(_) => {
-                    NO_ZBOX.lock().unwrap().insert(worker.to_string());
+                    NO_ZBOX.relock().insert(worker.to_string());
                     request_retry_busy(worker, &Msg::GetOpsBox { job, ops: ops[out.len()..].to_vec() })
                 }
             }
@@ -473,6 +567,8 @@ impl Conn {
         };
         let sa = std::net::ToSocketAddrs::to_socket_addrs(&direct)?.next().ok_or_else(|| ioerr("bad addr"))?;
         let s = TcpStream::connect_timeout(&sa, Duration::from_secs(3))?;
+        // without TCP_NODELAY the small messages of the handshake wait for the delayed ACK of the other side (about 40 ms each, measured)
+        let _ = s.set_nodelay(true);
         let (r, w, remote) = handshake(s, &Keys::generate(), true, Duration::from_secs(10))?;
         Ok(Conn { r, w, remote, relay })
     }
@@ -554,6 +650,8 @@ struct Peer {
     work: u128,
     height: u64,
     sync: SyncMode,
+    /// Bytes of replies queued for this connection and not written yet (see `queue_reply`).
+    queued: Arc<AtomicUsize>,
     /// Handle to close the socket when the node is stopped.
     kill: Option<TcpStream>,
 }
@@ -604,6 +702,8 @@ pub struct Node {
     /// Level 2 jobs computed as a background task (outside the node lock): results to merge back, jobs in progress.
     l2_inbox: Arc<Mutex<Vec<(JobId, L2Run)>>>,
     l2_computing: HashSet<JobId>,
+    /// Large-model jobs (inferworker.rs, docs/24): the models this node runs and the traces it computed. Set with `set_infer_worker`.
+    infer_worker: Option<crate::inferworker::InferWorker>,
     /// Slowing down of deep reorganisations (MESS, see chain.rs): OPTIONAL (`node --mess` or VEARL_MESS=1), disabled by default.
     pub mess: bool,
     /// Maximum size (serialised bytes) of a `Blocks` / `Headers` sync reply: a batch must never exceed the
@@ -646,7 +746,7 @@ pub struct RelayWorker {
 }
 
 pub fn relay_workers(sh: &Arc<Shared>) -> Vec<RelayWorker> {
-    let n = sh.node.lock().unwrap();
+    let n = sh.node.relock();
     let now = now_secs();
     let mut v: Vec<RelayWorker> = n
         .relay_routes
@@ -797,8 +897,10 @@ struct MlpRun {
 /// Disk persistence: append-only file of blocks (u32 LE length + bincode), replayed at startup.
 struct Store {
     path: PathBuf,
-    persisted: usize,
-    persisted_tip: Hash,
+    /// (offset in the file, header hash) of every block written, in order
+    frames: Vec<(u64, Hash)>,
+    /// length of the file after the last block written
+    end: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -839,7 +941,7 @@ impl Node {
 
 /// Submits a signed transaction (HTTP API): same admission and same relay as one received from a peer or from the CLI.
 pub fn submit_tx(sh: &Shared, t: SignedTx) -> Result<(), String> {
-    let mut n = sh.node.lock().unwrap();
+    let mut n = sh.node.relock();
     admit_tx(&mut n, t.clone())?;
     broadcast(&n, None, &Msg::NewTx(t));
     Ok(())
@@ -848,7 +950,7 @@ pub fn submit_tx(sh: &Shared, t: SignedTx) -> Result<(), String> {
 /// Submits an already complete block (pool: the work comes from the pool's miners, docs/16): same validation, persistence, mempool
 /// cleanup and relay as for a block mined by the node itself. Refuses a block whose parent is no longer the tip.
 pub fn submit_block(sh: &Shared, b: Block) -> Result<(), String> {
-    let mut n = sh.node.lock().unwrap();
+    let mut n = sh.node.relock();
     if n.chain.tip_hash() != b.header.prev {
         return Err("stale: the chain moved".into());
     }
@@ -903,16 +1005,16 @@ pub struct NodeHandle {
 
 impl NodeHandle {
     pub fn height(&self) -> u64 {
-        self.shared.node.lock().unwrap().chain.height()
+        self.shared.node.relock().chain.height()
     }
     pub fn tip(&self) -> Hash {
-        self.shared.node.lock().unwrap().chain.tip_hash()
+        self.shared.node.relock().chain.tip_hash()
     }
     pub fn work(&self) -> u128 {
-        self.shared.node.lock().unwrap().chain.total_work()
+        self.shared.node.relock().chain.total_work()
     }
     pub fn peer_count(&self) -> usize {
-        self.shared.node.lock().unwrap().peers.len()
+        self.shared.node.relock().peers.len()
     }
     /// Noise public key of the node (hex): to be shared so that others can pin it (`addr@hex`).
     pub fn id_hex(&self) -> String {
@@ -920,11 +1022,11 @@ impl NodeHandle {
     }
     /// Turns this node into a relay node (`node --relay`): workers behind a router that dial it can be reached through it.
     pub fn set_relay(&self, on: bool) {
-        self.shared.node.lock().unwrap().relay = on;
+        self.shared.node.relock().relay = on;
     }
     /// Number of workers currently announced to this relay node.
     pub fn relay_routes(&self) -> usize {
-        self.shared.node.lock().unwrap().relay_routes.len()
+        self.shared.node.relock().relay_routes.len()
     }
     /// Loads the model packs (`*.vblocks`) of a folder into the registry of this node, in the background: from then on a client that asks
     /// `HasModel` is told the blocks are here and sends nothing. With `watch`, the folder is looked at again every 30 s (the miner downloads the
@@ -932,7 +1034,7 @@ impl NodeHandle {
     pub fn preload_models(&self, dir: PathBuf, watch: bool) -> thread::JoinHandle<(usize, usize)> {
         let sh = self.shared.clone();
         thread::spawn(move || {
-            let n = sh.node.lock().unwrap().chain.params.n;
+            let n = sh.node.relock().chain.params.n;
             let (mut loaded, mut refused) = (0usize, 0usize);
             let mut done: HashSet<(String, u64)> = HashSet::new();
             loop {
@@ -948,7 +1050,7 @@ impl NodeHandle {
                     let mut added = 0usize;
                     let res = read_model_pack(&p, n, |w| {
                         let root = rows_tree(&w, n).root();
-                        let mut g = sh.node.lock().unwrap();
+                        let mut g = sh.node.relock();
                         if g.models.insert(root, w).is_none() {
                             g.models_pre += 1;
                             added += 1;
@@ -989,13 +1091,13 @@ impl NodeHandle {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.cancel.store(true, Ordering::SeqCst);
         // a stopped node closes its connections: its peers (and the relay nodes that route to it) notice at once
-        for p in self.shared.node.lock().unwrap().peers.values() {
+        for p in self.shared.node.relock().peers.values() {
             if let Some(k) = &p.kill {
                 let _ = k.shutdown(Shutdown::Both);
             }
         }
         // unblocks accept()
-        if let Some(a) = self.shared.listen.lock().unwrap().clone() {
+        if let Some(a) = self.shared.listen.relock().clone() {
             let _ = TcpStream::connect(a);
         }
     }
@@ -1003,7 +1105,12 @@ impl NodeHandle {
 
 /// Genesis hash: covers the work parameters, the allocations, the timestamp, the target, the durations and the difficulty adjustment.
 pub fn genesis_hash(g: &GenesisConfig) -> Hash {
-    h("vearl/genesis/v1", &[&bincode::serialize(&(g.params, &g.alloc, g.ts, g.target, g.timing, g.retarget)).unwrap()])
+    if g.models.is_empty() {
+        h("vearl/genesis/v1", &[&bincode::serialize(&(g.params, &g.alloc, g.ts, g.target, g.timing, g.retarget)).unwrap()])
+    } else {
+        // a genesis with models also commits to them (the hash of a genesis without models does not change)
+        h("vearl/genesis/v2", &[&bincode::serialize(&(g.params, &g.alloc, g.ts, g.target, g.timing, g.retarget, &g.models)).unwrap()])
+    }
 }
 
 fn parse_hex32(s: &str) -> Option<[u8; 32]> {
@@ -1051,16 +1158,20 @@ fn raise_backlog(l: &TcpListener) {
 fn raise_backlog(_: &TcpListener) {}
 
 pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
+    crate::heap::spawn_trimmer(); // before the chain is replayed: the replay of a long chain also leaves free memory in the arenas
     let listener = TcpListener::bind(&cfg.listen)?;
     raise_backlog(&listener);
     let addr = listener.local_addr()?.to_string();
     let mut chain = Chain::from_config(&cfg.genesis);
-    let store = cfg.data_dir.as_ref().map(|d| {
-        let _ = std::fs::create_dir_all(d);
-        let path = d.join("chain.bin");
-        let n = load_chain(&mut chain, &path);
-        Store { path, persisted: n, persisted_tip: chain.blocks.last().map(|b| b.header.hash()).unwrap_or([0u8; 32]) }
-    });
+    let store = match cfg.data_dir.as_ref() {
+        Some(d) => {
+            let _ = std::fs::create_dir_all(d);
+            let path = d.join("chain.bin");
+            let (frames, end) = load_chain(&mut chain, &path).map_err(|e| io::Error::new(e.kind(), format!("{}: the end of the block file cannot be set aside safely, free some disk space and start again ({e})", path.display())))?;
+            Some(Store { path, frames, end })
+        }
+        None => None,
+    };
     let keys = match &cfg.data_dir {
         Some(d) => Keys::load_or_create(&d.join("node.key")),
         None => Keys::generate(),
@@ -1114,6 +1225,7 @@ pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
             l2_runs: HashMap::new(),
             l2_inbox: Arc::new(Mutex::new(Vec::new())),
             l2_computing: HashSet::new(),
+            infer_worker: None,
             mess: std::env::var("VEARL_MESS").is_ok(),
             sync_budget: 8 << 20,
             relay: false,
@@ -1153,7 +1265,7 @@ pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
                 let Ok(pa) = s.peer_addr() else { continue };
                 let ip = pa.ip();
                 {
-                    let n = sh.node.lock().unwrap();
+                    let n = sh.node.relock();
                     if !ip.is_loopback() && n.banned.get(&ip).map_or(false, |t| t.elapsed() < Duration::from_secs(600)) {
                         continue;
                     }
@@ -1165,7 +1277,7 @@ pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
                 // connection says Hello, not here: a wallet or a tool is not a peer and must not be refused because nodes already use the address.
                 if !ip.is_loopback() {
                     let total = sh.conns.load(Ordering::SeqCst);
-                    let same = sh.conn_ips.lock().unwrap().get(&ip).copied().unwrap_or(0);
+                    let same = sh.conn_ips.relock().get(&ip).copied().unwrap_or(0);
                     if total >= LIM_CONNS.load(Ordering::SeqCst) {
                         note_refusal("too many connections in total", &ip);
                         continue;
@@ -1176,7 +1288,7 @@ pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
                     }
                 }
                 sh.conns.fetch_add(1, Ordering::SeqCst);
-                *sh.conn_ips.lock().unwrap().entry(ip).or_insert(0) += 1;
+                *sh.conn_ips.relock().entry(ip).or_insert(0) += 1;
                 let guard = ConnGuard { sh: sh.clone(), ip };
                 let sh2 = sh.clone();
                 thread::spawn(move || {
@@ -1201,13 +1313,13 @@ pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
                 // a worker whose claim had lost a race could not send anything any more (seen on the public testnet, 2026-10-25).
                 if !mines && last_evict.elapsed() >= Duration::from_secs(5) {
                     last_evict = Instant::now();
-                    let mut n = sh.node.lock().unwrap();
+                    let mut n = sh.node.relock();
                     let ts = now_secs().max(n.chain.tip_ts() + 1);
                     evict_stuck(&mut n, ts, &[0u8; 32]);
                 }
                 let (todo, mut out_ips, out_count, has_known) = {
-                    let n = sh.node.lock().unwrap();
-                    let mine = sh.listen.lock().unwrap().clone();
+                    let n = sh.node.relock();
+                    let mine = sh.listen.relock().clone();
                     let out_ips: Vec<IpAddr> = n.peers.values().filter(|p| p.outbound).filter_map(|p| p.ip).collect();
                     let out_count = n.peers.values().filter(|p| p.outbound).count();
                     let todo: Vec<String> = n
@@ -1229,14 +1341,16 @@ pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
                     warned = false;
                 }
                 let mut count = out_count;
+                let mut attempts = 0;
                 for a in todo {
-                    if count >= MAX_OUT {
-                        break;
+                    if count >= MAX_OUT || attempts >= 3 {
+                        break; // at most 3 connection attempts per pass: unreachable addresses (3 s each) must not hold the others back
                     }
                     let Some(sa) = std::net::ToSocketAddrs::to_socket_addrs(&a).ok().and_then(|mut i| i.next()) else { continue };
                     if !outbound_candidate_ok(&out_ips, &sa.ip()) {
                         continue;
                     }
+                    attempts += 1;
                     if dial(&sh, &a).is_ok() {
                         out_ips.push(sa.ip());
                         count += 1;
@@ -1258,7 +1372,7 @@ pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
 fn dial(sh: &Arc<Shared>, spec: &str) -> io::Result<()> {
     let (addr, pin) = split_spec(spec);
     if let Some(k) = pin {
-        sh.node.lock().unwrap().pins.insert(addr.clone(), k);
+        sh.node.relock().pins.insert(addr.clone(), k);
     }
     let sa: std::net::SocketAddr = std::net::ToSocketAddrs::to_socket_addrs(&addr)?.next().ok_or_else(|| ioerr("bad addr"))?;
     let s = TcpStream::connect_timeout(&sa, Duration::from_secs(3))?;
@@ -1268,8 +1382,8 @@ fn dial(sh: &Arc<Shared>, spec: &str) -> io::Result<()> {
 }
 
 fn hello(sh: &Shared) -> Msg {
-    let n = sh.node.lock().unwrap();
-    Msg::Hello { node_id: sh.node_id, genesis: sh.genesis_hash, height: n.chain.height(), work: n.chain.total_work(), listen: sh.listen.lock().unwrap().clone() }
+    let n = sh.node.relock();
+    Msg::Hello { node_id: sh.node_id, genesis: sh.genesis_hash, height: n.chain.height(), work: n.chain.total_work(), listen: sh.listen.relock().clone() }
 }
 
 fn penalize(n: &mut Node, id: u64, pts: u32) -> u32 {
@@ -1295,7 +1409,7 @@ fn peer_loop(sh: Arc<Shared>, stream: TcpStream, dialed: Option<String>) {
         return; // connection to ourselves
     }
     if let Some(a) = &dialed {
-        if let Some(pin) = sh.node.lock().unwrap().pins.get(a) {
+        if let Some(pin) = sh.node.relock().pins.get(a) {
             if *pin != remote {
                 eprintln!("[net] key of peer {a} differs from the pinned key: connection refused");
                 return;
@@ -1304,11 +1418,15 @@ fn peer_loop(sh: Arc<Shared>, stream: TcpStream, dialed: Option<String>) {
     }
 
     let (tx, rx): (SyncSender<Msg>, Receiver<Msg>) = sync_channel(512);
+    let queued = Arc::new(AtomicUsize::new(0));
+    let q_writer = queued.clone();
     thread::spawn(move || {
         while let Ok(m) = rx.recv() {
             match encode(&m) {
                 Ok(b) => {
-                    if writer.write_msg_bytes(&b).is_err() {
+                    let sent = writer.write_msg_bytes(&b);
+                    out_release(&q_writer, b.len());
+                    if sent.is_err() {
                         break;
                     }
                 }
@@ -1316,6 +1434,9 @@ fn peer_loop(sh: Arc<Shared>, stream: TcpStream, dialed: Option<String>) {
             }
         }
         writer.shutdown();
+        // what was still queued will never be written
+        let rest = q_writer.load(Ordering::SeqCst);
+        out_release(&q_writer, rest);
     });
     let _ = tx.send(hello(&sh));
 
@@ -1340,7 +1461,9 @@ fn peer_loop(sh: Arc<Shared>, stream: TcpStream, dialed: Option<String>) {
         } else {
             tokens = (tokens + last.elapsed().as_secs_f64() * 100.0).min(200.0);
             last = Instant::now();
-            tokens -= 1.0;
+            // the costs apply to CLIENT connections (anyone, no `Hello`). A peer relays blocks and transactions: with fast blocks and reorganisations its
+            // legitimate traffic goes well over what those costs allow, and a cut peer splits the network (seen in the tests, 2026-12).
+            tokens -= if peer_id.is_none() { msg_cost(&m) } else { peer_cost(&m) };
             if tokens < 0.0 {
                 break;
             }
@@ -1350,7 +1473,7 @@ fn peer_loop(sh: Arc<Shared>, stream: TcpStream, dialed: Option<String>) {
                 if *genesis != sh.genesis_hash {
                     break;
                 }
-                let mut n = sh.node.lock().unwrap();
+                let mut n = sh.node.relock();
                 if n.peers.values().any(|p| p.key == remote) {
                     break; // already connected to this identity
                 }
@@ -1376,16 +1499,30 @@ fn peer_loop(sh: Arc<Shared>, stream: TcpStream, dialed: Option<String>) {
                 }
                 let id = n.next_peer;
                 n.next_peer += 1;
-                let dial_addr = listen.clone().or(dialed.clone());
+                // the address to dial back: what WE dialed, or, for a peer that connected to us, its own IP (as we see it) with the port it says it listens
+                // on. The host it announces is not trusted: a stranger could make the node dial any address, or a name that resolves to one.
+                let dial_addr = match (&dialed, ip, listen.as_ref().and_then(|l| l.rsplit(':').next()?.parse::<u16>().ok())) {
+                    (Some(d), _, _) => Some(d.clone()),
+                    (None, Some(ip), Some(port)) if port != 0 => Some(std::net::SocketAddr::new(ip, port).to_string()),
+                    _ => None,
+                };
                 if let Some(a) = &dial_addr {
-                    if a.len() < 64 && n.known.insert(a.clone()) {
+                    if a.len() < 64 && n.known.len() < 256 && (dialed.is_some() || learned_addr_ok(a)) && n.known.insert(a.clone()) {
                         save_known(&n);
                     }
                 }
-                n.peers.insert(id, Peer { tx: tx.clone(), addr: addr.clone(), listen: dial_addr, key: remote, outbound, ip, score: 0, work: *work, height: *height, sync: SyncMode::Idle, kill: kill.as_ref().and_then(|k| k.try_clone().ok()) });
+                n.peers.insert(id, Peer { tx: tx.clone(), addr: addr.clone(), listen: dial_addr, key: remote, outbound, ip, score: 0, work: *work, height: *height, sync: SyncMode::Idle, queued: queued.clone(), kill: kill.as_ref().and_then(|k| k.try_clone().ok()) });
                 peer_id = Some(id);
                 let _ = reader.set_read_timeout(None);
                 let _ = tx.try_send(Msg::GetPeers);
+                // a transaction that arrived before this connection existed was never passed on to this peer: send the pending ones (a transaction that is
+                // already known is answered "duplicate", which is not a fault)
+                // (100 at most: well inside the burst that the rate limit of the other side allows)
+                for t in n.mempool.iter().take(100) {
+                    if tx.try_send(Msg::NewTx(t.clone())).is_err() {
+                        break;
+                    }
+                }
                 // a worker tells the relay nodes it dialed (PINNED seeds only: an older node would not understand the message) which
                 // account it works for, so that clients that cannot reach it can still audit it through them
                 if let (Some(a), Some(sk)) = (&dialed, &n.relay_sk) {
@@ -1403,11 +1540,21 @@ fn peer_loop(sh: Arc<Shared>, stream: TcpStream, dialed: Option<String>) {
                         relay_request(&sh, to, req, &tx); // the reply comes later, from the worker's connection
                         continue;
                     }
+                    if is_put(other) && !put_allowed(sh.node.relock().worker.is_some(), ip) {
+                        let _ = queue_reply(&tx, &queued, Msg::Ack { ok: false, info: "this node does not store job data for strangers (it is not a worker)".into() });
+                        continue;
+                    }
                     if let Some(reply) = client_reply(&sh, other) {
                         if matches!(reply, Msg::Ack { ok: true, .. }) && matches!(other, Msg::PutJob { .. } | Msg::PutMlp { .. } | Msg::PutTiled { .. } | Msg::PutProg { .. } | Msg::PutProgMore { .. } | Msg::PutModel { .. } | Msg::PutProgRef { .. } | Msg::PutTiledStage { .. } | Msg::PutTiledDone { .. }) {
                             persist_put(&sh, other);
                         }
-                        let _ = tx.try_send(reply);
+                        match queue_reply(&tx, &queued, reply) {
+                            Ok(()) => {}
+                            Err(true) => break, // it does not read what we send
+                            Err(false) => {
+                                let _ = tx.try_send(Msg::Ack { ok: false, info: "busy, try again".into() });
+                            }
+                        }
                         continue;
                     }
                     break;
@@ -1429,12 +1576,16 @@ fn peer_loop(sh: Arc<Shared>, stream: TcpStream, dialed: Option<String>) {
                     continue;
                 }
                 let r = {
-                    let mut n = sh.node.lock().unwrap();
+                    let mut n = sh.node.relock();
                     on_msg(&sh, &mut n, id, other.clone())
                 };
                 if let Err(e) = r {
                     if let Some(ip) = ip {
-                        sh.node.lock().unwrap().banned.insert(ip, Instant::now());
+                        let mut n = sh.node.relock();
+                        if n.banned.len() > 4096 {
+                            n.banned.retain(|_, t| t.elapsed() < Duration::from_secs(600)); // rotating addresses must not grow the table without end
+                        }
+                        n.banned.insert(ip, Instant::now());
                     }
                     let _ = tx.try_send(Msg::Ack { ok: false, info: e });
                     break;
@@ -1443,7 +1594,7 @@ fn peer_loop(sh: Arc<Shared>, stream: TcpStream, dialed: Option<String>) {
         }
     }
     if let Some(id) = peer_id {
-        let mut n = sh.node.lock().unwrap();
+        let mut n = sh.node.relock();
         n.peers.remove(&id);
         // relay node: the routes of this connection disappear, and the clients waiting on it are told at once
         n.relay_routes.retain(|_, p| *p != id);
@@ -1468,7 +1619,7 @@ const PUT_FILE: &str = "putdata.bin";
 const PUT_FILE_MAX: u64 = 2 << 30;
 
 fn persist_put(sh: &Arc<Shared>, m: &Msg) {
-    let Some(dir) = sh.node.lock().unwrap().data_dir.clone() else { return };
+    let Some(dir) = sh.node.relock().data_dir.clone() else { return };
     let path = dir.join(PUT_FILE);
     if std::fs::metadata(&path).map_or(0, |m| m.len()) >= PUT_FILE_MAX {
         return;
@@ -1486,7 +1637,7 @@ fn persist_put(sh: &Arc<Shared>, m: &Msg) {
 
 /// Reloads the deposited data (at startup, before accepting connections) by replaying the `Put*` requests.
 fn load_puts(sh: &Arc<Shared>) {
-    let Some(dir) = sh.node.lock().unwrap().data_dir.clone() else { return };
+    let Some(dir) = sh.node.relock().data_dir.clone() else { return };
     let Ok(mut f) = File::open(dir.join(PUT_FILE)) else { return };
     let mut count = 0;
     loop {
@@ -1514,7 +1665,7 @@ fn load_puts(sh: &Arc<Shared>) {
 
 /// `OpsBox` reply: prefix of the requested operations, as bounding boxes, at most OPS_BOX_BUDGET bytes (at least one).
 fn ops_box_reply(tensors: &[Vec<i8>], zs: &[Option<Vec<i32>>], ops: &[u8], pn: usize) -> Msg {
-    if ops.is_empty() || ops.iter().any(|op| *op as usize >= zs.len()) {
+    if !ops_list_ok(ops, zs.len()) {
         return Msg::Ack { ok: false, info: "no such operation".into() };
     }
     let (mut items, mut bytes) = (vec![], 0usize);
@@ -1544,7 +1695,7 @@ fn relay_request(sh: &Arc<Shared>, to: &RelayTo, req: &[u8], client: &SyncSender
     let nack = |info: &str| {
         let _ = client.try_send(Msg::Ack { ok: false, info: info.to_string() });
     };
-    let mut n = sh.node.lock().unwrap();
+    let mut n = sh.node.relock();
     if !n.relay {
         return nack("this node is not a relay");
     }
@@ -1603,7 +1754,7 @@ fn client_reply(sh: &Arc<Shared>, m: &Msg) -> Option<Msg> {
         // the operations of a program are borrowed under the lock (two Arcs) then boxed OUTSIDE the lock: the parallel
         // requests of a client no longer block the node (nor each other)
         let (run, pn) = {
-            let n = sh.node.lock().unwrap();
+            let n = sh.node.relock();
             let run = if n.worker.map_or(false, |w| w.no_serve) { None } else { n.prog_runs.get(job).map(|r| (r.tensors.clone(), r.zs.clone())) };
             (run, n.chain.params.n)
         };
@@ -1614,12 +1765,46 @@ fn client_reply(sh: &Arc<Shared>, m: &Msg) -> Option<Msg> {
             None => Msg::Ack { ok: false, info: "no such operation".into() },
         });
     }
-    let mut n = sh.node.lock().unwrap();
+    if let Msg::GetInferSpan { job, op, lo, len } = m {
+        // the trace is borrowed under the lock (one Arc), the span is opened OUTSIDE it: hashing a tensor of tens of MB must not stop the node,
+        // and at most INFER_SPAN_MAX requests of this kind work at the same time (the others are told to come back)
+        static OPENING: AtomicUsize = AtomicUsize::new(0);
+        struct Slot;
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                OPENING.fetch_sub(1, Ordering::SeqCst); // also when the opening panics
+            }
+        }
+        if OPENING.fetch_add(1, Ordering::SeqCst) >= INFER_SPAN_MAX {
+            OPENING.fetch_sub(1, Ordering::SeqCst);
+            return Some(Msg::Ack { ok: false, info: "busy, try again".into() });
+        }
+        let _slot = Slot;
+        let run = sh.node.relock().infer_worker.as_ref().and_then(|w| w.prover(job));
+        let reply = match run.and_then(|p| p.open_span(*op as usize, *lo as usize, *len as usize).ok()) {
+            Some(o) => Msg::InferSpan(o),
+            None => Msg::Ack { ok: false, info: "no such result here".into() },
+        };
+        return Some(reply);
+    }
+    let mut n = sh.node.relock();
     let _held = LockTimer::new("client request");
     match m {
-        Msg::GetServed(_) | Msg::GetRep(_) | Msg::GetStatus | Msg::FeeBeacon(_) | Msg::GetAccount(_) | Msg::NewTx(_) | Msg::PutJob { .. } | Msg::GetJob(_) | Msg::GetResult(_) | Msg::PutMlp { .. } | Msg::GetMlp(_) | Msg::GetLayer { .. } | Msg::PutTiled { .. } | Msg::GetTiled(_) | Msg::GetTiledGroup { .. } | Msg::PutProg { .. } | Msg::GetProg(_) | Msg::GetOp { .. } | Msg::GetL2(_) | Msg::GetL2Chunk { .. } | Msg::PutProgMore { .. } | Msg::PutModel { .. } | Msg::HasModel { .. } | Msg::PutProgRef { .. } | Msg::PutTiledStage { .. } | Msg::PutTiledDone { .. } | Msg::GetTiledProduct { .. } | Msg::GetTiledSum { .. } | Msg::GetHeaders { .. } | Msg::GetAccountProof(_) | Msg::GetOpsBox { .. } => on_msg_reply(sh, &mut n, m),
+        Msg::GetServed(_) | Msg::GetRep(_) | Msg::GetStatus | Msg::FeeBeacon(_) | Msg::GetAccount(_) | Msg::NewTx(_) | Msg::PutJob { .. } | Msg::GetJob(_) | Msg::GetResult(_) | Msg::PutMlp { .. } | Msg::GetMlp(_) | Msg::GetLayer { .. } | Msg::PutTiled { .. } | Msg::GetTiled(_) | Msg::GetTiledGroup { .. } | Msg::PutProg { .. } | Msg::GetProg(_) | Msg::GetOp { .. } | Msg::GetL2(_) | Msg::GetL2Chunk { .. } | Msg::GetInferSpan { .. } | Msg::GetInferGen(_) | Msg::GetInfer(_) | Msg::PutProgMore { .. } | Msg::PutModel { .. } | Msg::HasModel { .. } | Msg::PutProgRef { .. } | Msg::PutTiledStage { .. } | Msg::PutTiledDone { .. } | Msg::GetTiledProduct { .. } | Msg::GetTiledSum { .. } | Msg::GetHeaders { .. } | Msg::GetAccountProof(_) | Msg::GetOpsBox { .. } => on_msg_reply(sh, &mut n, m),
         _ => None,
     }
+}
+
+/// Who may deposit job data on a node. Anyone may talk to a node without being a peer, so job data is taken only from the machine itself (a user's own
+/// client giving its job to its own node) and by a node that WORKS (`--worker`, which must accept the data of its clients, directly or through a relay):
+/// on a seed or a plain node a stranger could otherwise fill the memory (the model registry alone holds up to a gigabyte), the disk (`putdata.bin`,
+/// 2 GB) and keep the node lock busy hashing matrices.
+pub fn put_allowed(is_worker: bool, ip: Option<std::net::IpAddr>) -> bool {
+    is_worker || ip.map_or(false, |i| i.is_loopback())
+}
+
+fn is_put(m: &Msg) -> bool {
+    matches!(m, Msg::PutJob { .. } | Msg::PutMlp { .. } | Msg::PutTiled { .. } | Msg::PutProg { .. } | Msg::PutProgMore { .. } | Msg::PutModel { .. } | Msg::PutProgRef { .. } | Msg::PutTiledStage { .. } | Msg::PutTiledDone { .. })
 }
 
 fn on_msg_reply(sh: &Arc<Shared>, n: &mut Node, m: &Msg) -> Option<Msg> {
@@ -1760,6 +1945,18 @@ fn on_msg_reply(sh: &Arc<Shared>, n: &mut Node, m: &Msg) -> Option<Msg> {
                 kernel: j.kernel.clone(),
             },
             None => Msg::Ack { ok: false, info: "unknown job".into() },
+        }),
+        Msg::GetInfer(id) => Some(match n.chain.state.infer.get(id) {
+            Some(j) => Msg::InferInfo { status: j.status.name().to_string(), root: j.status.agreed_root(), tokens: j.n_tokens, model: j.model, workers: j.status.executors(), gen: j.gen, eos: j.eos },
+            None => Msg::Ack { ok: false, info: "unknown job".into() },
+        }),
+        Msg::GetInferGen(job) => Some(match n.infer_worker.as_ref().and_then(|w| w.claim(job)) {
+            Some(c) => Msg::InferGen(c),
+            None => Msg::Ack { ok: false, info: "no such result here".into() },
+        }),
+        Msg::GetInferSpan { job, op, lo, len } => Some(match n.infer_worker.as_ref().and_then(|w| w.span(job, *op as usize, *lo as usize, *len as usize).ok()) {
+            Some(o) => Msg::InferSpan(o),
+            None => Msg::Ack { ok: false, info: "no such result here".into() },
         }),
         Msg::GetL2Chunk { job, chunk } => Some(match n.l2_runs.get(job) {
             Some(r) if (*chunk as usize) < r.outs.len() => Msg::L2ChunkData { out: r.outs[*chunk as usize].clone(), path: r.tree.proof(*chunk as usize) },
@@ -1940,19 +2137,14 @@ fn admit_tx(n: &mut Node, t: SignedTx) -> Result<(), String> {
     if n.mempool_ids.contains(&id) {
         return Err("duplicate".into());
     }
-    if n.mempool.len() >= MEMPOOL_MAX {
-        return Err("mempool full".into());
-    }
     let from = t.tx.from;
     let pending = n.mempool.iter().filter(|x| x.tx.from == from).count();
     if pending >= MEMPOOL_PER_SENDER {
         return Err("too many pending txs for this sender".into());
     }
-    let msg = bincode::serialize(&t.tx).map_err(|e| e.to_string())?;
-    if !verify_sig(&from, &msg, &t.sig) {
-        return Err("bad signature".into());
-    }
-    if t.tx.nonce != n.chain.state.nonce(&from) + pending as u64 {
+    // the cheap checks come BEFORE the signature: verifying one (a post-quantum one takes milliseconds) is the costly step, and a flood of transactions
+    // from throwaway keys, wrong nonces or empty accounts is refused without paying it
+    if t.tx.nonce != n.chain.state.nonce(&from).saturating_add(pending as u64) {
         return Err("bad nonce (must follow the sender's pending sequence)".into());
     }
     if n.chain.state.balance(&from) < t.tx.fee {
@@ -1963,10 +2155,120 @@ fn admit_tx(n: &mut Node, t: SignedTx) -> Result<(), String> {
     if n.chain.state.balance(&from) == 0 {
         return Err("cannot pay: empty account".into());
     }
+    let msg = crate::types::tx_message(&n.chain.state.chain_id, &t.tx);
+    if !verify_sig(&from, &msg, &t.sig) {
+        return Err("bad signature".into());
+    }
+    // a full mempool is not first come, first served (audit S3: a few dozen funded keys sending fee-0 transactions kept everyone else out): the
+    // newcomer takes the place of the worst pending transaction if it is better (more fee, or a sender that holds fewer places)
+    if n.mempool.len() >= MEMPOOL_MAX {
+        make_room(n, &from, t.tx.fee, pending)?;
+    }
     n.mempool_ids.insert(id);
     n.mempool_since.insert(id, Instant::now());
     n.mempool.push(t);
     Ok(())
+}
+
+/// The mempool is full: removes the worst pending transaction to make room for one of `from` (fee `fee`, `pending` already pending), or refuses.
+/// A victim is always the LAST transaction of its sender (the nonces stay in sequence): the lowest fee first, among those the sender holding the most
+/// places. The newcomer must beat it: a higher fee, or the same fee and a sender that holds at least two places fewer.
+fn make_room(n: &mut Node, from: &PubKey, fee: u64, pending: usize) -> Result<(), String> {
+    let mut count: HashMap<PubKey, usize> = HashMap::new();
+    let mut last: HashMap<PubKey, usize> = HashMap::new();
+    for (i, t) in n.mempool.iter().enumerate() {
+        *count.entry(t.tx.from).or_default() += 1;
+        if last.get(&t.tx.from).map_or(true, |&j| n.mempool[j].tx.nonce < t.tx.nonce) {
+            last.insert(t.tx.from, i);
+        }
+    }
+    let victim = last.iter().filter(|(f, _)| *f != from).map(|(f, &i)| (n.mempool[i].tx.fee, std::cmp::Reverse(count[f]), i)).min();
+    let Some((vfee, std::cmp::Reverse(vcount), i)) = victim else { return Err("mempool full".into()) };
+    if fee < vfee || (fee == vfee && pending + 1 >= vcount) {
+        return Err("mempool full".into());
+    }
+    let gone = n.mempool.remove(i);
+    let id = gone.id();
+    n.mempool_ids.remove(&id);
+    n.mempool_since.remove(&id);
+    Ok(())
+}
+
+/// The queue after a reorganisation: the pending transactions and those of the abandoned blocks TOGETHER, in nonce order (adding the abandoned
+/// ones after the pending ones refused them all, and left the pending ones behind a gap). `account` gives (next nonce, balance) on the new
+/// chain. Per sender only an unbroken run of nonces from the next one is kept. The third field (abandoned) is carried through.
+fn requeue_order(mut all: Vec<(SignedTx, Instant, bool)>, account: impl Fn(&PubKey) -> (u64, u64)) -> Vec<(SignedTx, Instant, bool)> {
+    all.sort_by_key(|x| x.0.tx.nonce); // stable; only the order per sender matters
+    let mut kept: HashMap<PubKey, usize> = HashMap::new();
+    let mut ids = HashSet::new();
+    let mut out = Vec::new();
+    for x in all {
+        let (from, fee) = (x.0.tx.from, x.0.tx.fee);
+        let (nonce, balance) = account(&from);
+        let count = kept.entry(from).or_default();
+        if out.len() >= MEMPOOL_MAX || *count >= MEMPOOL_PER_SENDER || x.0.tx.nonce != nonce.saturating_add(*count as u64) || balance == 0 || balance < fee {
+            continue;
+        }
+        if !ids.insert(x.0.id()) {
+            continue;
+        }
+        *count += 1;
+        out.push(x);
+    }
+    out
+}
+
+/// Rebuilds the queue after a reorganisation. The signatures were verified when the transactions first came in, or with their block.
+/// Returns how many transactions of the abandoned blocks are back.
+fn requeue(n: &mut Node, abandoned: Vec<SignedTx>) -> usize {
+    let now = Instant::now();
+    let mut all: Vec<(SignedTx, Instant, bool)> = std::mem::take(&mut n.mempool)
+        .into_iter()
+        .map(|t| {
+            let since = n.mempool_since.get(&t.id()).copied().unwrap_or(now);
+            (t, since, false)
+        })
+        .collect();
+    all.extend(abandoned.into_iter().map(|t| (t, now, true)));
+    n.mempool_ids.clear();
+    n.mempool_since.clear();
+    let st = &n.chain.state;
+    let mut back = 0;
+    for (t, since, was_abandoned) in requeue_order(all, |from| (st.nonce(from), st.balance(from))) {
+        let id = t.id();
+        n.mempool_ids.insert(id);
+        n.mempool_since.insert(id, since);
+        n.mempool.push(t);
+        back += usize::from(was_abandoned);
+    }
+    back
+}
+
+#[cfg(test)]
+mod requeue_tests {
+    use super::*;
+    use crate::types::{Tx, TxKind};
+
+    fn tx(seed: u8, nonce: u64) -> SignedTx {
+        SignedTx { tx: Tx { from: [seed; 32], nonce, fee: 1, kind: TxKind::Transfer { to: [0; 32], amount: 1 } }, sig: vec![] }
+    }
+
+    #[test]
+    fn abandoned_transactions_go_back_in_front_of_the_pending_ones() {
+        let now = Instant::now();
+        // the new chain is at nonce 3: 3 and 4 were in abandoned blocks, 5 is pending, 7 is behind a hole, 2 is applied already
+        let all: Vec<_> = [(5u64, false), (7, false), (3, true), (4, true), (2, true)].iter().map(|&(n, a)| (tx(1, n), now, a)).collect();
+        let other = tx(2, 3);
+        let mut all = all;
+        all.push((other.clone(), now, false));
+        all.push((other, now, true)); // the same transaction on both sides is kept once
+        let out = requeue_order(all, |_| (3, 100));
+        let mine: Vec<u64> = out.iter().filter(|x| x.0.tx.from == tx(1, 0).tx.from).map(|x| x.0.tx.nonce).collect();
+        assert_eq!(mine, vec![3, 4, 5]);
+        assert_eq!(out.len(), 4);
+        // no balance left: nothing is kept
+        assert!(requeue_order(vec![(tx(1, 3), now, true)], |_| (3, 0)).is_empty());
+    }
 }
 
 fn prune_mempool(n: &mut Node) {
@@ -1979,6 +2281,13 @@ fn prune_mempool(n: &mut Node) {
 
 /// Time after which the head transaction of a sender, still not applicable, is considered STUCK.
 const STUCK_SECS: u64 = 30;
+
+/// `STUCK_SECS`, shortened by the environment variable `VEARL_STUCK_SECS` (in seconds). Only the tests that mine one block per second use it: a
+/// transaction that a reorganisation made invalid must go before the 30 blocks of a job phase are over, which is 30 s there and 5 minutes with the
+/// 10-second blocks of the network.
+fn stuck_secs() -> u64 {
+    std::env::var("VEARL_STUCK_SECS").ok().and_then(|v| v.parse().ok()).filter(|s: &u64| *s >= 1).unwrap_or(STUCK_SECS)
+}
 /// A nonce GAP (the expected transaction is missing: lost in a reorganisation or at restart) is handled faster:
 /// if it has not arrived through gossip within a few seconds, it will not arrive.
 const GAP_SECS: u64 = 10;
@@ -1995,14 +2304,19 @@ fn evict_stuck(n: &mut Node, ts: u64, miner: &PubKey) {
     let (st, h, params) = (n.chain.state.clone(), n.chain.height(), n.chain.params);
     let senders: HashSet<PubKey> = n.mempool.iter().map(|t| t.tx.from).collect();
     let mut drop_from: HashSet<PubKey> = HashSet::new();
+    let mut trials = 0usize;
     for from in senders {
         let expect = st.nonce(&from);
         let Some(head) = n.mempool.iter().filter(|t| t.tx.from == from).min_by_key(|t| t.tx.nonce) else { continue };
         let age = n.mempool_since.get(&head.id()).map_or(u64::MAX, |s| now.duration_since(*s).as_secs());
-        if age < if head.tx.nonce != expect { GAP_SECS } else { STUCK_SECS } {
+        if age < if head.tx.nonce != expect { GAP_SECS.min(stuck_secs()) } else { stuck_secs() } {
             continue;
         }
-        let blocked = head.tx.nonce != expect || st.clone().apply_tx(head, h, ts, miner, &params).is_err();
+        // at most 64 full-state trial applications per pass (each clones the state): the rest is looked at on the next pass
+        let blocked = head.tx.nonce != expect || {
+            trials += 1;
+            trials <= 64 && st.clone().apply_tx(head, h, ts, miner, &params).is_err()
+        };
         if blocked {
             drop_from.insert(from);
         }
@@ -2028,17 +2342,21 @@ fn maybe_sync(n: &mut Node, id: u64) {
     }
 }
 
-fn write_frame(f: &mut File, b: &Block) -> io::Result<()> {
+/// Writes one block, returns the bytes written.
+fn write_frame(f: &mut File, b: &Block) -> io::Result<u64> {
     let bytes = bincode::serialize(b).map_err(ioerr)?;
     f.write_all(&(bytes.len() as u32).to_le_bytes())?;
-    f.write_all(&bytes)
+    f.write_all(&bytes)?;
+    Ok(4 + bytes.len() as u64)
 }
 
-/// Replays the block file; stops (and truncates) at the first invalid or incomplete block.
-fn load_chain(chain: &mut Chain, path: &PathBuf) -> usize {
-    let Ok(mut f) = File::open(path) else { return 0 };
+/// Replays the block file: returns the position of every block that replays and where the last one ends. What follows (a write cut short by a crash or a full
+/// disk) is NOT thrown away: it is first copied to `chain.rejected-<time>` and only then cut off; if it cannot be copied the node does not start. On
+/// 2026-11-19 a full disk left a partial block in the file, the node went on writing after it, and the next start silently erased 30 hours of the testnet.
+fn load_chain(chain: &mut Chain, path: &PathBuf) -> io::Result<(Vec<(u64, Hash)>, u64)> {
+    let Ok(mut f) = File::open(path) else { return Ok((vec![], 0)) };
     let mut ok_bytes = 0u64;
-    let mut count = 0;
+    let mut frames = Vec::new();
     loop {
         let mut l = [0u8; 4];
         if f.read_exact(&mut l).is_err() {
@@ -2053,48 +2371,70 @@ fn load_chain(chain: &mut Chain, path: &PathBuf) -> usize {
             break;
         }
         let Ok(b) = bincode::deserialize::<Block>(&buf) else { break };
+        let hash = b.header.hash();
         if chain.validate_and_apply(b).is_err() {
             break;
         }
+        frames.push((ok_bytes, hash));
         ok_bytes += 4 + len as u64;
-        count += 1;
     }
-    drop(f);
-    if let Ok(f) = OpenOptions::new().write(true).open(path) {
-        let _ = f.set_len(ok_bytes); // discard an interrupted write
+    let total = f.metadata()?.len();
+    if total > ok_bytes {
+        let side = path.with_extension(format!("rejected-{}", now_secs()));
+        f.seek(SeekFrom::Start(ok_bytes))?;
+        let saved = File::create(&side).and_then(|mut out| io::copy(&mut f, &mut out).and_then(|_| out.sync_all()));
+        if let Err(e) = saved {
+            let _ = std::fs::remove_file(&side);
+            return Err(e);
+        }
+        eprintln!("[store] WARNING: {} bytes after block {} do not replay: saved to {}, then removed from the block file", total - ok_bytes, frames.len(), side.display());
+        OpenOptions::new().write(true).open(path)?.set_len(ok_bytes)?;
     }
-    count
+    Ok((frames, ok_bytes))
 }
 
+/// Writes the new blocks. After a reorganisation only the end of the file is touched (the abandoned blocks are cut off, the new ones appended): the whole
+/// chain used to be rewritten next to itself for a one-block reorganisation, which needs as much free disk as the chain is large.
 fn persist(n: &mut Node) {
     let Some(st) = n.store.as_mut() else { return };
     let blocks = &n.chain.blocks;
+    let mut keep = st.frames.len().min(blocks.len());
+    while keep > 0 && st.frames[keep - 1].1 != blocks[keep - 1].header.hash() {
+        keep -= 1;
+    }
+    if keep == st.frames.len() && keep == blocks.len() {
+        return;
+    }
+    let start = st.frames.get(keep).map_or(st.end, |f| f.0);
     let mut cache = HashMap::new();
-    let prefix_ok = st.persisted == 0 || blocks.get(st.persisted - 1).map(|b| b.header.hash()) == Some(st.persisted_tip);
-    let res = if prefix_ok {
-        OpenOptions::new().create(true).append(true).open(&st.path).and_then(|mut f| {
-            for b in &blocks[st.persisted.min(blocks.len())..] {
-                write_frame(&mut f, &n.chain.full_block(b, &mut cache))?;
+    let mut added = Vec::new();
+    let res = (|| -> io::Result<u64> {
+        let mut f = OpenOptions::new().create(true).write(true).open(&st.path)?;
+        f.set_len(start)?;
+        f.seek(SeekFrom::Start(start))?;
+        let mut end = start;
+        for b in &blocks[keep..] {
+            let len = write_frame(&mut f, &n.chain.full_block(b, &mut cache))?;
+            added.push((end, b.header.hash()));
+            end += len;
+        }
+        f.sync_data()?;
+        Ok(end)
+    })();
+    st.frames.truncate(keep);
+    match res {
+        Ok(end) => {
+            st.frames.extend(added);
+            st.end = end;
+        }
+        Err(e) => {
+            // a block cut short must never stay in the file: whatever is written after it would be lost at the next start
+            if let Ok(f) = OpenOptions::new().write(true).open(&st.path) {
+                let _ = f.set_len(start);
             }
-            f.sync_data()
-        })
-    } else {
-        // reorganisation: the complete chain is rewritten (temporary file + atomic rename); the proofs dropped from memory are rebuilt
-        let tmp = st.path.with_extension("tmp");
-        File::create(&tmp)
-            .and_then(|mut f| {
-                for b in blocks {
-                    write_frame(&mut f, &n.chain.full_block(b, &mut cache))?;
-                }
-                f.sync_data()
-            })
-            .and_then(|_| std::fs::rename(&tmp, &st.path))
-    };
-    if res.is_ok() {
-        st.persisted = blocks.len();
-        st.persisted_tip = blocks.last().map(|b| b.header.hash()).unwrap_or([0u8; 32]);
-    } else {
-        eprintln!("[store] write failed: {:?}", res.err());
+            st.end = start;
+            eprintln!("[store] write failed: {e} (the block file stops at block {keep}; it is completed when there is room again)");
+        }
     }
 }
 
@@ -2117,7 +2457,7 @@ fn on_msg(sh: &Arc<Shared>, n: &mut Node, id: u64, m: Msg) -> Result<(), String>
         Msg::Peers(list) => {
             let before = n.known.len();
             for a in list.into_iter().take(32) {
-                if a.len() < 64 && !a.contains('@') && n.known.len() < 256 {
+                if a.len() < 64 && !a.contains('@') && n.known.len() < 256 && learned_addr_ok(&a) {
                     n.known.insert(a);
                 }
             }
@@ -2126,9 +2466,13 @@ fn on_msg(sh: &Arc<Shared>, n: &mut Node, id: u64, m: Msg) -> Result<(), String>
             }
         }
         Msg::GetBlocks { from } => {
+            // a peer that does not read what it asked for is not served again (and not at the price of building more blocks)
+            if n.peers.get(&id).map_or(false, |p| p.queued.load(Ordering::SeqCst) > OUT_QUEUE_MAX) {
+                return Err("the peer does not read its replies".into());
+            }
             let blocks = sync_batch(n, from as usize, |b| b.clone());
             if let Some(p) = n.peers.get(&id) {
-                let _ = p.tx.try_send(Msg::Blocks(blocks));
+                let _ = queue_reply(&p.tx, &p.queued, Msg::Blocks(blocks));
             }
         }
         Msg::NewTx(t) => match admit_tx(n, t.clone()) {
@@ -2175,9 +2519,12 @@ fn on_msg(sh: &Arc<Shared>, n: &mut Node, id: u64, m: Msg) -> Result<(), String>
         }
         Msg::GetHeaders { .. } | Msg::GetAccountProof(_) => {
             // light client connected as a peer (after Hello): we answer on the same connection
+            if n.peers.get(&id).map_or(false, |p| p.queued.load(Ordering::SeqCst) > OUT_QUEUE_MAX) {
+                return Err("the peer does not read its replies".into());
+            }
             if let Some(r) = on_msg_reply(sh, n, &m) {
                 if let Some(p) = n.peers.get(&id) {
-                    let _ = p.tx.try_send(r);
+                    let _ = queue_reply(&p.tx, &p.queued, r);
                 }
             }
         }
@@ -2201,7 +2548,7 @@ fn on_msg(sh: &Arc<Shared>, n: &mut Node, id: u64, m: Msg) -> Result<(), String>
                         let sh2 = sh.clone();
                         thread::spawn(move || {
                             let ok = d.parse::<std::net::SocketAddr>().ok().map_or(false, |a| TcpStream::connect_timeout(&a, Duration::from_secs(3)).is_ok());
-                            if let Some(e) = sh2.node.lock().unwrap().relay_direct.get_mut(&account) {
+                            if let Some(e) = sh2.node.relock().relay_direct.get_mut(&account) {
                                 e.direct = Some(ok);
                             }
                         });
@@ -2226,7 +2573,7 @@ fn on_msg(sh: &Arc<Shared>, n: &mut Node, id: u64, m: Msg) -> Result<(), String>
         Msg::MlpInfo { .. } | Msg::LayerData { .. } | Msg::Rep { .. } | Msg::GetRep(_) | Msg::GetServed(_) | Msg::Served { .. } => {}
         Msg::PutTiled { .. } | Msg::GetTiled(_) | Msg::GetTiledGroup { .. } | Msg::TiledInfo { .. } | Msg::TiledGroup { .. } => {}
         Msg::PutProg { .. } | Msg::GetProg(_) | Msg::GetOp { .. } | Msg::ProgInfo { .. } | Msg::OpData { .. } => {}
-        Msg::GetL2(_) | Msg::GetL2Chunk { .. } | Msg::L2Info { .. } | Msg::L2ChunkData { .. } | Msg::PutProgMore { .. } => {}
+        Msg::GetL2(_) | Msg::GetL2Chunk { .. } | Msg::L2Info { .. } | Msg::L2ChunkData { .. } | Msg::GetInferSpan { .. } | Msg::InferSpan(_) | Msg::GetInferGen(_) | Msg::InferGen(_) | Msg::GetInfer(_) | Msg::InferInfo { .. } | Msg::PutProgMore { .. } => {}
         Msg::PutModel { .. } | Msg::HasModel { .. } | Msg::ModelHave { .. } | Msg::PutProgRef { .. } => {}
         Msg::PutTiledStage { .. } | Msg::PutTiledDone { .. } | Msg::GetTiledProduct { .. } | Msg::TiledProduct { .. } | Msg::GetTiledSum { .. } | Msg::TiledSum { .. } => {}
     }
@@ -2291,6 +2638,14 @@ fn on_blocks(sh: &Arc<Shared>, n: &mut Node, id: u64, v: Vec<Block>) -> Result<(
             match v.first() {
                 None => Err("peer has no blocks at the requested height".into()),
                 Some(b0) if joins(b0) => {
+                    // the blocks of a competing chain wait in memory until the whole chain is there: one such download at a time
+                    if n.peers.iter().any(|(k, q)| *k != id && matches!(q.sync, SyncMode::Fork { .. })) {
+                        // not now: this peer goes back to idle, and is asked again at the next opportunity (it must not stay stuck in `Locate`)
+                        if let Some(p) = n.peers.get_mut(&id) {
+                            p.sync = SyncMode::Idle;
+                        }
+                        return Ok(());
+                    }
                     let next = from + v.len() as u64;
                     let p = n.peers.get_mut(&id).unwrap();
                     p.sync = SyncMode::Fork { base: from, buf: v };
@@ -2312,7 +2667,7 @@ fn on_blocks(sh: &Arc<Shared>, n: &mut Node, id: u64, v: Vec<Block>) -> Result<(
         SyncMode::Fork { base, mut buf } => {
             let more = !v.is_empty();
             buf.extend(v);
-            if buf.len() > 200_000 {
+            if buf.len() > FORK_MAX_BLOCKS {
                 return Err("peer chain too long".into());
             }
             if more {
@@ -2343,7 +2698,7 @@ fn finish_fork(sh: &Arc<Shared>, n: &mut Node, id: u64, base: u64, buf: Vec<Bloc
             let orphaned: Vec<SignedTx> = old.iter().flat_map(|b| b.txs.iter().cloned()).filter(|t| !new_ids.contains(&t.id())).collect();
             let depth = old.len();
             adopt_tip_changed(sh, n);
-            let readded = orphaned.into_iter().filter(|t| admit_tx(n, t.clone()).is_ok()).count();
+            let readded = requeue(n, orphaned);
             if depth > 0 || readded > 0 {
                 eprintln!("[node] reorganisation: {depth} block(s) abandoned, {readded} transaction(s) put back into the mempool");
             }
@@ -2369,8 +2724,36 @@ pub fn select_txs(n: &Node, miner: &PubKey, ts: u64) -> Vec<SignedTx> {
     let mut bytes = 0u64;
     let debug = std::env::var("VEARL_DEBUG_MEMPOOL").is_ok();
     let mut skipped: Vec<String> = Vec::new();
-    for t in &n.mempool {
-        if out.len() >= 200 {
+    // Not first come, first served either: one transaction per sender per round (the sender's own nonce order is kept), the better fees first in
+    // each round, so that a sender who floods the mempool cannot push the others out of the 200 places of a block.
+    let mut queues: Vec<std::collections::VecDeque<&SignedTx>> = Vec::new();
+    {
+        let mut by_sender: HashMap<PubKey, usize> = HashMap::new();
+        for t in &n.mempool {
+            let q = *by_sender.entry(t.tx.from).or_insert_with(|| {
+                queues.push(Default::default());
+                queues.len() - 1
+            });
+            queues[q].push_back(t);
+        }
+        for q in queues.iter_mut() {
+            q.make_contiguous().sort_by_key(|t| t.tx.nonce);
+        }
+    }
+    let mut order: Vec<&SignedTx> = Vec::with_capacity(n.mempool.len());
+    loop {
+        let mut round: Vec<&SignedTx> = queues.iter_mut().filter_map(|q| q.pop_front()).collect();
+        if round.is_empty() {
+            break;
+        }
+        round.sort_by_key(|t| std::cmp::Reverse(t.tx.fee));
+        order.extend(round);
+    }
+    // each attempt clones the whole state: attempts are bounded (a mempool full of transactions that cannot apply would otherwise cost
+    // thousands of clones for every block template, on the mining thread, under the node lock)
+    let mut attempts = 0usize;
+    for t in order {
+        if out.len() >= 200 || attempts >= 600 {
             break;
         }
         let sz = bincode::serialized_size(t).unwrap_or(u64::MAX);
@@ -2380,6 +2763,7 @@ pub fn select_txs(n: &Node, miner: &PubKey, ts: u64) -> Vec<SignedTx> {
         if matches!(&t.tx.kind, TxKind::L2(crate::l2::L2Tx::Fraud { .. })) && out.iter().filter(|o: &&SignedTx| matches!(&o.tx.kind, TxKind::L2(crate::l2::L2Tx::Fraud { .. }))).count() >= MAX_L2_FRAUD_PER_BLOCK {
             continue; // consensus cap on level 2 fraud proofs per block: this one will wait for the next
         }
+        attempts += 1;
         let mut probe = st.clone();
         match probe.apply_tx(t, height, ts, miner, &n.chain.params) {
             Ok(()) => {
@@ -2410,7 +2794,7 @@ pub fn select_txs(n: &Node, miner: &PubKey, ts: u64) -> Vec<SignedTx> {
 fn push_own_tx(n: &mut Node, sk: &SigningKey, kind: TxKind) {
     let from = pubkey(sk);
     let pending = n.mempool.iter().filter(|t| t.tx.from == from).count() as u64;
-    let tx = SignedTx::new(Tx { from, nonce: n.chain.state.nonce(&from) + pending, fee: 0, kind }, sk);
+    let tx = SignedTx::new_on(&n.chain.state.chain_id, Tx { from, nonce: n.chain.state.nonce(&from) + pending, fee: 0, kind }, sk);
     // The transaction must also be RELAYED: otherwise it would only be included if this node finds a block itself, which almost never happens to a small miner
     // (or to a node whose mining is paused during another miner's window).
     if admit_tx(n, tx.clone()).is_ok() {
@@ -2483,7 +2867,7 @@ fn slash_step(n: &mut Node, sk: &SigningKey) {
 /// Returns the mining target (Job or Layer class) if one is active for this node.
 /// A worker computes a paid job IN THE BACKGROUND (block products, programs, level 2): the GPU is not free for another miner.
 fn background_compute_busy(n: &Node) -> bool {
-    n.worker.is_some() && (!n.tiled_computing.is_empty() || !n.prog_computing.is_empty() || !n.l2_computing.is_empty())
+    n.worker.is_some() && (!n.tiled_computing.is_empty() || !n.prog_computing.is_empty() || !n.l2_computing.is_empty() || n.infer_worker.as_ref().is_some_and(|w| w.busy()))
 }
 
 fn worker_step(n: &mut Node, sk: &SigningKey) -> Option<Target> {
@@ -2559,7 +2943,7 @@ fn worker_step(n: &mut Node, sk: &SigningKey) -> Option<Target> {
     }
 
     // block-product matrix jobs
-    let done: Vec<(JobId, TiledRun)> = std::mem::take(&mut *n.tiled_inbox.lock().unwrap());
+    let done: Vec<(JobId, TiledRun)> = std::mem::take(&mut *n.tiled_inbox.relock());
     for (id, run) in done {
         n.tiled_computing.remove(&id);
         n.tiled_runs.insert(id, run);
@@ -2617,7 +3001,7 @@ fn worker_step(n: &mut Node, sk: &SigningKey) -> Option<Target> {
                             };
                             let (product_roots, c_roots) = (roots(&products), roots(&sums));
                             eprintln!("[worker] block product {}x{}x{}: {} exact GEMMs {:.2} s, {} Merkle roots {:.2} s", dims.0, dims.1, dims.2, products.len(), t_gemm, products.len() + sums.len(), t_start.elapsed().as_secs_f64() - t_gemm);
-                            inbox.lock().unwrap().push((id, TiledRun { product_roots, c_roots, products, sums, ..Default::default() }));
+                            inbox.relock().push((id, TiledRun { product_roots, c_roots, products, sums, ..Default::default() }));
                         });
                     }
                     continue;
@@ -2672,7 +3056,7 @@ fn worker_step(n: &mut Node, sk: &SigningKey) -> Option<Target> {
     }
 
     // verifiable tensor programs
-    let done: Vec<(JobId, ProgRun)> = std::mem::take(&mut *n.prog_inbox.lock().unwrap());
+    let done: Vec<(JobId, ProgRun)> = std::mem::take(&mut *n.prog_inbox.relock());
     for (id, run) in done {
         n.prog_computing.remove(&id);
         n.prog_runs.insert(id, run);
@@ -2748,48 +3132,50 @@ fn worker_step(n: &mut Node, sk: &SigningKey) -> Option<Target> {
                     prog_busy += 1;
                 }
             }
-            ProgStatus::Working { worker, .. } if *worker == me => {
+            // no run for a job that is mine: not computed yet, or dropped while another branch gave the job to someone else and the chain came back
+            // (a COMPLETE job too: without the data the client's requests go unanswered and the bond is slashed)
+            ProgStatus::Working { worker, .. } | ProgStatus::Complete { worker, .. } if *worker == me && !n.prog_runs.contains_key(&id) => {
                 let p = n.chain.params;
-                if !n.prog_runs.contains_key(&id) {
-                    // full execution + Merkle roots IN THE BACKGROUND (outside the node lock): a 195-operation program at
-                    // n = 1024 takes seconds, during which all requests (clients, peers) were waiting; merged back on the next turn
-                    if n.prog_computing.insert(id) {
-                        let d = &n.prog_data[di];
-                        let (x0, ws, ops) = (d.x0.clone(), d.ws.clone(), j.ops.clone());
-                        let w = n.worker.unwrap_or_default();
-                        let inbox = n.prog_inbox.clone();
-                        let nn = p.n;
-                        thread::spawn(move || {
-                            let (mut tensors, mut zs) = (vec![x0], Vec::<Option<Vec<i32>>>::new());
-                            let mut gemm_seen = 0;
-                            let mut col_cheated = false;
-                            for (k, op) in ops.iter().enumerate() {
-                                let (mut z, mut out) = eval_op(op, &tensors, &ws, nn);
-                                if let Op::Gemm { shift, relu, .. } | Op::GemmAT { shift, relu, .. } = op {
-                                    gemm_seen += 1;
-                                    if w.cheat && gemm_seen == 2 {
-                                        let zz = z.as_mut().unwrap();
-                                        zz[3 * nn + 5] += 1 << *shift; // TEST: wrong GEMM (output consistent with the falsified Z)
-                                        out = zz.iter().map(|&v| act_fn(v, *shift, *relu)).collect();
-                                    }
-                                    if w.cheat_act && gemm_seen == 1 {
-                                        out[0] = out[0].wrapping_add(1); // TEST: wrong activation, correct Z
-                                    }
-                                } else if w.cheat_elem && k == 0 && !op.is_col_op() {
-                                    out[0] = out[0].wrapping_add(1); // TEST: wrong output of the non-Gemm operation
-                                } else if w.cheat_col && op.is_col_op() && !col_cheated {
-                                    col_cheated = true;
-                                    out[0] = out[0].wrapping_add(1); // TEST: wrong column 0 (softmax / normalisation)
+                // full execution + Merkle roots IN THE BACKGROUND (outside the node lock): a 195-operation program at
+                // n = 1024 takes seconds, during which all requests (clients, peers) were waiting; merged back on the next turn
+                if n.prog_computing.insert(id) {
+                    let d = &n.prog_data[di];
+                    let (x0, ws, ops) = (d.x0.clone(), d.ws.clone(), j.ops.clone());
+                    let w = n.worker.unwrap_or_default();
+                    let inbox = n.prog_inbox.clone();
+                    let nn = p.n;
+                    thread::spawn(move || {
+                        let (mut tensors, mut zs) = (vec![x0], Vec::<Option<Vec<i32>>>::new());
+                        let mut gemm_seen = 0;
+                        let mut col_cheated = false;
+                        for (k, op) in ops.iter().enumerate() {
+                            let (mut z, mut out) = eval_op(op, &tensors, &ws, nn);
+                            if let Op::Gemm { shift, relu, .. } | Op::GemmAT { shift, relu, .. } = op {
+                                gemm_seen += 1;
+                                if w.cheat && gemm_seen == 2 {
+                                    let zz = z.as_mut().unwrap();
+                                    zz[3 * nn + 5] += 1 << *shift; // TEST: wrong GEMM (output consistent with the falsified Z)
+                                    out = zz.iter().map(|&v| act_fn(v, *shift, *relu)).collect();
                                 }
-                                zs.push(z);
-                                tensors.push(out);
+                                if w.cheat_act && gemm_seen == 1 {
+                                    out[0] = out[0].wrapping_add(1); // TEST: wrong activation, correct Z
+                                }
+                            } else if w.cheat_elem && k == 0 && !op.is_col_op() {
+                                out[0] = out[0].wrapping_add(1); // TEST: wrong output of the non-Gemm operation
+                            } else if w.cheat_col && op.is_col_op() && !col_cheated {
+                                col_cheated = true;
+                                out[0] = out[0].wrapping_add(1); // TEST: wrong column 0 (softmax / normalisation)
                             }
-                            let roots = crate::crypto::par_map_heavy(zs.len(), |k| (zs[k].as_ref().map_or([0u8; 32], |z| c_root(z, nn)), cols_tree(&tensors[k + 1], nn).root()));
-                            inbox.lock().unwrap().push((id, ProgRun { tensors: Arc::new(tensors), zs: Arc::new(zs), roots, cms: HashMap::new(), next: 0 }));
-                        });
-                    }
-                    continue;
+                            zs.push(z);
+                            tensors.push(out);
+                        }
+                        let roots = crate::crypto::par_map_heavy(zs.len(), |k| (zs[k].as_ref().map_or([0u8; 32], |z| c_root(z, nn)), cols_tree(&tensors[k + 1], nn).root()));
+                        inbox.relock().push((id, ProgRun { tensors: Arc::new(tensors), zs: Arc::new(zs), roots, cms: HashMap::new(), next: 0 }));
+                    });
                 }
+                continue;
+            }
+            ProgStatus::Working { worker, .. } if *worker == me => {
                 // publish all the remaining operations, in order (sequential nonces in the same block); roots already computed
                 let run = n.prog_runs.get(&id).unwrap();
                 let to_post: Vec<(u8, Hash, Hash)> = (j.posted.len()..j.ops.len()).map(|k| (k as u8, run.roots[k].0, run.roots[k].1)).collect();
@@ -2919,7 +3305,7 @@ fn worker_step(n: &mut Node, sk: &SigningKey) -> Option<Target> {
     {
         use crate::l2::*;
         // results of finished background computations
-        let done: Vec<(JobId, L2Run)> = std::mem::take(&mut *n.l2_inbox.lock().unwrap());
+        let done: Vec<(JobId, L2Run)> = std::mem::take(&mut *n.l2_inbox.relock());
         for (id, run) in done {
             n.l2_computing.remove(&id);
             n.l2_runs.insert(id, run);
@@ -2979,7 +3365,7 @@ fn worker_step(n: &mut Node, sk: &SigningKey) -> Option<Target> {
                                     outs[mid][0] ^= 1; // TEST: a wrong chunk, committed in the root
                                 }
                                 let tree = chunk_tree(&outs);
-                                inbox.lock().unwrap().push((id, L2Run { outs, tree }));
+                                inbox.relock().push((id, L2Run { outs, tree }));
                             });
                         }
                         continue;
@@ -3010,7 +3396,22 @@ fn worker_step(n: &mut Node, sk: &SigningKey) -> Option<Target> {
             }
         }
     }
+
+    // large-model jobs: holder declaration, commit, reveal, dispute moves, settlement (computed in the background)
+    if let Some(mut w) = n.infer_worker.take() {
+        let mine: Vec<TxKind> = n.mempool.iter().filter(|t| t.tx.from == me).map(|t| t.tx.kind.clone()).collect();
+        let txs = w.step(&n.chain, &mine, sk, height, now);
+        n.infer_worker = Some(w);
+        for k in txs {
+            push_own_tx(n, sk, k);
+        }
+    }
     active
+}
+
+/// Installs the large-model worker of this node (the models it runs, its bond, test and watch options).
+pub fn set_infer_worker(sh: &Shared, w: crate::inferworker::InferWorker) {
+    sh.node.relock().infer_worker = Some(w);
 }
 
 /// Diagnostic (VEARL_TIMING=1): reports on stderr any section held for more than 50 ms under the node lock.
@@ -3041,7 +3442,7 @@ fn mining_loop(sh: Arc<Shared>, sk: SigningKey, use_gpu: bool, log: bool) {
             // so that a job that arrives takes the GPU back at once (the scheduler reads `native_work`).
             if last_probe.elapsed() >= Duration::from_millis(400) {
                 last_probe = Instant::now();
-                let mut n = sh.node.lock().unwrap();
+                let mut n = sh.node.relock();
                 if n.worker.is_some() {
                     let busy = worker_step(&mut n, &sk).is_some() || background_compute_busy(&n);
                     sh.native_work.store(!busy, Ordering::SeqCst);
@@ -3051,7 +3452,7 @@ fn mining_loop(sh: Arc<Shared>, sk: SigningKey, use_gpu: bool, log: bool) {
             continue;
         }
         let (tpl, txs, ts) = {
-            let mut n = sh.node.lock().unwrap();
+            let mut n = sh.node.relock();
             let _held = LockTimer::new("mining loop (template, worker_step)");
             sh.cancel.store(false, Ordering::SeqCst);
             if sh.paused.load(Ordering::SeqCst) {
@@ -3091,7 +3492,7 @@ fn mining_loop(sh: Arc<Shared>, sk: SigningKey, use_gpu: bool, log: bool) {
         };
         match mine_template(&tpl, &sk, txs, ts, Some(&sh.cancel), use_gpu, &mut cache) {
             Ok(out) => {
-                let mut n = sh.node.lock().unwrap();
+                let mut n = sh.node.relock();
                 let _held = LockTimer::new("mined block: validation and application");
                 if n.chain.tip_hash() != tpl.prev {
                     continue; // a block from the network arrived in the meantime
@@ -3175,6 +3576,16 @@ fn mining_loop(sh: Arc<Shared>, sk: SigningKey, use_gpu: bool, log: bool) {
 }
 
 /// Minimal client (CLI): opens an encrypted channel, sends a request and reads the reply.
+/// Chain identifier (genesis hash) a node reports in its Hello: what a client needs to sign a transaction for that chain.
+pub fn chain_id(addr: &str) -> io::Result<Hash> {
+    let mut c = Conn::connect(addr)?;
+    c.set_timeout(Duration::from_secs(10));
+    match c.recv()? {
+        Msg::Hello { genesis, .. } => Ok(genesis),
+        m => Err(io::Error::new(io::ErrorKind::InvalidData, format!("expected a Hello, got {m:?}"))),
+    }
+}
+
 pub fn request(addr: &str, m: &Msg) -> io::Result<Msg> {
     let mut c = Conn::connect(addr)?;
     c.set_timeout(Duration::from_secs(10));

@@ -5,6 +5,7 @@
 //! What this provides: confidentiality + integrity of the stream, identity of a peer = its static X25519 key
 //! (the key of a known peer can be PINNED). What it does NOT provide: it does not prevent an attacker from
 //! multiplying its own identities (Sybil); network anonymity (the IP stays visible); no external review.
+use crate::relock::Relock;
 use snow::{Builder, TransportState};
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -47,7 +48,15 @@ impl Keys {
         }
         let mut raw = k.private.to_vec();
         raw.extend_from_slice(&k.public);
-        let _ = std::fs::write(path, raw);
+        // created with 0600 from the start (writing first and restricting afterwards left the private key readable for a moment)
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let _ = o.open(path).and_then(|mut f| f.write_all(&raw));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -139,7 +148,7 @@ impl SecureReader {
             }
             let ct = read_frame(&mut self.stream)?;
             let mut pt = vec![0u8; ct.len()];
-            let n = self.st.lock().unwrap().read_message(&ct, &mut pt).map_err(ioerr)?;
+            let n = self.st.relock().read_message(&ct, &mut pt).map_err(ioerr)?;
             self.buf.extend_from_slice(&pt[..n]);
         }
     }
@@ -160,7 +169,7 @@ impl SecureWriter {
         let mut wire = Vec::with_capacity(plain.len() + (plain.len() / (MAX_FRAME - TAG) + 1) * (TAG + 2));
         let mut ct = vec![0u8; MAX_FRAME];
         for chunk in plain.chunks(MAX_FRAME - TAG) {
-            let n = self.st.lock().unwrap().write_message(chunk, &mut ct).map_err(ioerr)?;
+            let n = self.st.relock().write_message(chunk, &mut ct).map_err(ioerr)?;
             wire.extend_from_slice(&(n as u16).to_be_bytes());
             wire.extend_from_slice(&ct[..n]);
         }

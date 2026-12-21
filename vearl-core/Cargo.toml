@@ -36,6 +36,8 @@ path = "src/bin/devnet.rs"
 
 [profile.release]
 opt-level = 3
+# a silent wrap-around of an amount or a counter would be a consensus bug: stop with a panic instead (audit S6)
+overflow-checks = true
 
 [build-dependencies]
 blake3 = "1"
@@ -60,6 +62,15 @@ required-features = ["gpu"]
 name = "gpumine"
 path = "src/bin/gpumine.rs"
 required-features = ["gpu"]
+
+[[test]]
+name = "infer_gpu"
+path = "tests/infer_gpu.rs"
+required-features = ["gpu"]
+
+[[bin]]
+name = "vearl-infermodel"
+path = "src/bin/infermodel.rs"
 
 [[bin]]
 name = "node"

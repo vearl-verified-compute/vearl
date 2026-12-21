@@ -153,7 +153,7 @@ class TiledChain:
     # ---------------- transactions ----------------
     def apply_tx(self, t, height, ts, miner):
         try:
-            Ed25519PublicKey.from_public_bytes(bytes.fromhex(t["from"])).verify(bytes.fromhex(t["sig"]), tx_bytes(t))
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(t["from"])).verify(bytes.fromhex(t["sig"]), C.sign_bytes(tx_bytes(t)))
         except (InvalidSignature, ValueError):
             raise Invalid("signature")
         if self.nonce.get(t["from"], 0) != t["nonce"]:
@@ -451,7 +451,7 @@ def header_bytes(hd):
 def signed(st, seed, kind):
     who = C.pub_hex(seed)
     t = {"from": who, "nonce": st.nonce.get(who, 0), "fee": 0, "kind": kind}
-    t["sig"] = C.priv(seed).sign(tx_bytes(t)).hex()
+    t["sig"] = C.priv(seed).sign(C.sign_bytes(tx_bytes(t))).hex()
     t["id"] = tx_id(t).hex()
     return t
 
@@ -563,6 +563,7 @@ def build_extension(V, path):
 
 def main(path):
     V = json.load(open(path))
+    C.CHAIN_ID = bytes.fromhex(V["genesis"]["chain_id"])   # the chain id (genesis hash) every transaction signature covers
     if "--extend" in sys.argv:
         return build_extension(V, sys.argv[sys.argv.index("--extend") + 1])
     m = TiledChain(V)

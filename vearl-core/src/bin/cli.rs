@@ -28,6 +28,7 @@
 //! vearl-cli mlp-submit NODE WORKER seed:CLIENT ESCROW_PER_LAYER LAYERS DATA_SEED   (quantised multi-layer inference)
 //! vearl-cli mlp-status NODE JOBID_HEX
 //! vearl-cli mlp-finish NODE WORKER seed:CLIENT JOBID_HEX LAYERS DATA_SEED   (verifies each layer: Accept or Fraud)
+use vearl_core::relock::Relock;
 use ed25519_dalek::SigningKey;
 use vearl_core::crypto::*;
 use vearl_core::l2::*;
@@ -119,7 +120,7 @@ fn next_nonce(node: &str, pk: PubKey) -> u64 {
 }
 
 fn send(node: &str, sk: &SigningKey, kind: TxKind) -> Msg {
-    let tx = SignedTx::new(Tx { from: pubkey(sk), nonce: next_nonce(node, pubkey(sk)), fee: 0, kind }, sk);
+    let tx = SignedTx::new_on(&chain_id(node).expect("node"), Tx { from: pubkey(sk), nonce: next_nonce(node, pubkey(sk)), fee: 0, kind }, sk);
     request(node, &Msg::NewTx(tx)).expect("node")
 }
 
@@ -190,7 +191,7 @@ fn run_cmd() {
             let sk = key(&a[2]);
             let amount = (a[4].parse::<f64>().unwrap() * COIN as f64) as u64;
             let fee = a.get(5).map_or(0, |f| (f.parse::<f64>().unwrap() * COIN as f64) as u64);
-            let tx = SignedTx::new(Tx { from: pubkey(&sk), nonce: next_nonce(node, pubkey(&sk)), fee, kind: TxKind::Transfer { to: parse_pk(&a[3]), amount } }, &sk);
+            let tx = SignedTx::new_on(&chain_id(node).expect("node"), Tx { from: pubkey(&sk), nonce: next_nonce(node, pubkey(&sk)), fee, kind: TxKind::Transfer { to: parse_pk(&a[3]), amount } }, &sk);
             println!("tx {} -> {:?}", hex(&tx.id()[..8]), request(node, &Msg::NewTx(tx)).expect("node"));
         }
         "job-submit" => {
@@ -388,7 +389,7 @@ fn run_cmd() {
                                 let t_root = t.elapsed().as_secs_f64();
                                 let t = std::time::Instant::now();
                                 let ok = !full_mode && freivalds_sum(am, bm, (i, j), (bk, bj), &c, pp.n, 24);
-                                prof.lock().unwrap().iter_mut().zip([t_req, t_root, t.elapsed().as_secs_f64()]).for_each(|(a, b)| *a += b);
+                                prof.relock().iter_mut().zip([t_req, t_root, t.elapsed().as_secs_f64()]).for_each(|(a, b)| *a += b);
                                 Ok((i, j, c, ok))
                             })
                         })
@@ -482,7 +483,7 @@ fn run_cmd() {
                 return;
             }
             let t_verify = t2.elapsed().as_secs_f64();
-            let pf = *prof.lock().unwrap();
+            let pf = *prof.relock();
             println!("client profile (time accumulated over the threads): requests {:.1} s, Merkle roots {:.1} s, Freivalds {:.1} s", pf[0], pf[1], pf[2]);
             println!("{} sums C_ij verified (Merkle root + Freivalds 24 rounds on the sum of the {} block products) -> Accept: {:?}", bi * bj, bk, send(node, &sk, TxKind::Tiled(TiledTx::Accept { job_id: id })));
             let bytes: Vec<u8> = c_full.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -955,6 +956,156 @@ fn run_cmd() {
             Msg::L2Info { status, chunks, escrow_net, root, .. } => println!("L2 {status}: {chunks} chunks, net escrow {}, root {:?}", escrow_net as f64 / COIN as f64, root.map(|r| hex(&r[..4]))),
             m => println!("{m:?}"),
         },
+        "infer-submit" => {
+            // infer-submit NODE KEY MODEL_ID TOKEN,TOKEN,... K ESCROW : a large-model job (docs/24): k executions, the answer is verified on chain
+            let sk = key(&a[2]);
+            let model = parse_pk(&a[3]);
+            let tokens: Vec<u32> = a[4].split(',').map(|t| t.trim().parse().expect("token id")).collect();
+            let k: u8 = a[5].parse().expect("2 or 3");
+            let escrow = (a[6].parse::<f64>().unwrap() * COIN as f64) as u64;
+            let height = match request(node, &Msg::GetStatus).expect("node") {
+                Msg::Status { height, .. } => height,
+                m => panic!("{m:?}"),
+            };
+            let id = vearl_core::inferjob::infer_id(&pubkey(&sk), next_nonce(node, pubkey(&sk)), &model, &tokens, k);
+            println!("Submit: {:?}", send(node, &sk, TxKind::Infer(vearl_core::inferjob::InferTx::Submit { model, tokens, k, escrow, deadline: height + DEADLINE_BLOCKS })));
+            println!("job_id = {}", hex(&id));
+        }
+        "infer-price" => {
+            // infer-price NODE MODEL_FILE TOKENS K (NODE is not used: write -) : the least escrow the chain accepts for this job (the flat floor plus the compute of K executions)
+            let model = vearl_core::infer::Model::load(std::path::Path::new(&a[2])).unwrap_or_else(|e| panic!("{e}"));
+            let (t, k): (usize, u8) = (a[3].parse().expect("tokens"), a[4].parse().expect("k"));
+            let macs = model.program.macs_for(t).unwrap_or_else(|e| panic!("{e}"));
+            let floor = vearl_core::inferjob::floor_price(&model.program, t, k).unwrap_or_else(|e| panic!("{e}"));
+            println!("{:.2} billion multiply-accumulates per execution, floor price {:.4} VRL for {k} executions", macs as f64 / 1e9, floor as f64 / COIN as f64);
+        }
+        "infer-submit-gen" => {
+            // infer-submit-gen NODE KEY MODEL_ID TOKEN,TOKEN,... NEW EOS|- K ESCROW : a job that GENERATES up to NEW tokens after the prompt (greedy), in one job
+            let sk = key(&a[2]);
+            let model = parse_pk(&a[3]);
+            let tokens: Vec<u32> = a[4].split(',').map(|t| t.trim().parse().expect("token id")).collect();
+            let new: u32 = a[5].parse().expect("number of tokens to generate");
+            let eos: Option<u32> = if a[6] == "-" { None } else { Some(a[6].parse().expect("stop token id or -")) };
+            let k: u8 = a[7].parse().expect("2 or 3");
+            let escrow = (a[8].parse::<f64>().unwrap() * COIN as f64) as u64;
+            let height = match request(node, &Msg::GetStatus).expect("node") {
+                Msg::Status { height, .. } => height,
+                m => panic!("{m:?}"),
+            };
+            let id = vearl_core::inferjob::infer_gen_id(&pubkey(&sk), next_nonce(node, pubkey(&sk)), &model, &tokens, new, eos, k);
+            let deadline = height + DEADLINE_BLOCKS + 4 * new as u64;
+            println!("Submit: {:?}", send(node, &sk, TxKind::Infer(vearl_core::inferjob::InferTx::SubmitGen { model, tokens, new, eos, k, escrow, deadline })));
+            println!("job_id = {}", hex(&id));
+        }
+        "infer-submit-sample" => {
+            // infer-submit-sample NODE KEY MODEL_ID TOKENS NEW EOS|- TOP_K UNIT K ESCROW : a generation that DRAWS each token among the TOP_K highest logits
+            // (weight halving every 16 UNITs of raw logit below the best; UNIT = T * ln2 / (16 * s_logit) for the temperature T)
+            let sk = key(&a[2]);
+            let model = parse_pk(&a[3]);
+            let tokens: Vec<u32> = a[4].split(',').map(|t| t.trim().parse().expect("token id")).collect();
+            let new: u32 = a[5].parse().expect("number of tokens to generate");
+            let eos: Option<u32> = if a[6] == "-" { None } else { Some(a[6].parse().expect("stop token id or -")) };
+            let sampling = vearl_core::infer::Sampling { top_k: a[7].parse().expect("top_k 2..256"), unit: a[8].parse().expect("unit >= 1") };
+            let k: u8 = a[9].parse().expect("2 or 3");
+            let escrow = (a[10].parse::<f64>().unwrap() * COIN as f64) as u64;
+            let height = match request(node, &Msg::GetStatus).expect("node") {
+                Msg::Status { height, .. } => height,
+                m => panic!("{m:?}"),
+            };
+            let greedy = vearl_core::inferjob::infer_gen_id(&pubkey(&sk), next_nonce(node, pubkey(&sk)), &model, &tokens, new, eos, k);
+            let id = vearl_core::inferjob::infer_sample_id(&greedy, &sampling);
+            let deadline = height + DEADLINE_BLOCKS + 4 * new as u64;
+            println!("Submit: {:?}", send(node, &sk, TxKind::Infer(vearl_core::inferjob::InferTx::SubmitSample { model, tokens, new, eos, sampling, k, escrow, deadline })));
+            println!("job_id = {}", hex(&id));
+        }
+        "infer-price-gen" => {
+            // infer-price-gen NODE MODEL_FILE PROMPT_TOKENS NEW K (NODE is not used: write -) : the least escrow for a generation of NEW tokens
+            let model = vearl_core::infer::Model::load(std::path::Path::new(&a[2])).unwrap_or_else(|e| panic!("{e}"));
+            let (t, new, k): (usize, u32, u8) = (a[3].parse().expect("prompt tokens"), a[4].parse().expect("new tokens"), a[5].parse().expect("k"));
+            let floor = vearl_core::inferjob::floor_price_gen(&model.program, t, new, k).unwrap_or_else(|e| panic!("{e}"));
+            println!("floor price {:.4} VRL for {new} generated tokens after {t} prompt tokens, {k} executions (a run that stops early at its stop token is refunded the compute it did not use)", floor as f64 / COIN as f64);
+        }
+        "infer-generated" => {
+            // infer-generated NODE EXECUTOR JOB : the tokens of a generation job, read from an executor and checked against the agreed root
+            let id = parse_pk(&a[3]);
+            let Msg::InferInfo { root: Some(root), gen, .. } = request(node, &Msg::GetInfer(id)).expect("node") else {
+                println!("the job is not agreed yet");
+                return;
+            };
+            if gen == 0 {
+                println!("this job is not a generation: use infer-result");
+                return;
+            }
+            match request(&a[2], &Msg::GetInferGen(id)) {
+                Ok(Msg::InferGen(c)) if vearl_core::infer::gen_root(&c) == root => println!("verified against the agreed root: {} tokens
+{{\"generated\":{:?}}}", c.tokens.len(), c.tokens),
+                Ok(Msg::InferGen(_)) => println!("REFUSED: these tokens do not hash to the agreed root"),
+                m => println!("{m:?}"),
+            }
+        }
+        "infer-status" => match request(node, &Msg::GetInfer(parse_pk(&a[2]))).expect("node") {
+            Msg::InferInfo { status, root, tokens, workers, .. } => println!("{status}: {tokens} tokens, trace root {:?}, executors {}", root.map(|r| hex(&r[..8])), workers.len()),
+            m => println!("{m:?}"),
+        },
+        "infer-advice" => {
+            // infer-advice ESCROW_VRL : the number of executors and the moment to use a result (docs/24 section 17)
+            let v: f64 = a[2].parse().unwrap_or_else(|_| panic!("infer-advice ESCROW_VRL"));
+            let (k, when) = if v < 20.0 { (2, "agreed (the result is checked by two blind executions; a wrong one can still be challenged until the window ends)") } else { (3, "settled (wait for the end of the challenge window: the money at stake justifies three executors and the wait)") };
+            println!("k = {k}; use the result at: {when}");
+        }
+        "infer-wait" => {
+            // infer-wait NODE JOB [agreed|settled] [TIMEOUT_SECS] : exit 0 when the job reached that point (default settled), 2 if it failed or expired, 3 on timeout
+            let id = parse_pk(&a[2]);
+            let want = a.get(3).map(|s| s.as_str()).unwrap_or("settled");
+            let limit: u64 = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(3600);
+            let t0 = std::time::Instant::now();
+            loop {
+                if let Ok(Msg::InferInfo { status, .. }) = request(node, &Msg::GetInfer(id)) {
+                    println!("{status}");
+                    let reached = status == "settled" || (want == "agreed" && status == "agreed");
+                    if reached {
+                        return;
+                    }
+                    if status == "failed" || status == "expired" {
+                        std::process::exit(2);
+                    }
+                }
+                if t0.elapsed().as_secs() >= limit {
+                    std::process::exit(3);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        }
+        "infer-result" => {
+            // infer-result NODE EXECUTOR JOB MODEL_FILE [OUT.i16 [all]] : the last token's output vector (or every row with `all`, for a
+            // model that reads the whole sequence), read from an executor and checked against the agreed root; written as raw little-endian
+            // int16 to OUT.i16 when given (the input of `vearl-infermodel finish`)
+            let id = parse_pk(&a[3]);
+            let model = vearl_core::infer::Model::load(std::path::Path::new(&a[4])).unwrap_or_else(|e| panic!("{e}"));
+            let Msg::InferInfo { root: Some(root), tokens, .. } = request(node, &Msg::GetInfer(id)).expect("node") else {
+                println!("the job is not agreed yet");
+                return;
+            };
+            let shapes = model.program.shapes_for(tokens as usize).unwrap_or_else(|e| panic!("{e}"));
+            let op = shapes.len() - 1;
+            let (r, c) = shapes[op];
+            let all = a.get(6).map(|x| x == "all").unwrap_or(false);
+            let (lo, len) = if all { (0, r * c) } else { ((r - 1) * c, c) };
+            match request(&a[2], &Msg::GetInferSpan { job: id, op: op as u32, lo: lo as u64, len: len as u64 }) {
+                Ok(Msg::InferSpan(o)) => match vearl_core::infer::read_result_span(&o, &root, shapes.len(), shapes[op], op, lo, len) {
+                    Ok(v) => {
+                        println!("verified against the agreed root: {} values, first {:?}", v.len(), &v[..v.len().min(8)]);
+                        if let Some(out) = a.get(5) {
+                            let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+                            std::fs::write(out, raw).unwrap_or_else(|e| panic!("{out}: {e}"));
+                            println!("written to {out} ({} rows of {c})", v.len() / c);
+                        }
+                    }
+                    Err(e) => println!("REFUSED: {e}"),
+                },
+                m => println!("{m:?}"),
+            }
+        }
         "l2-who" => {
             // Which of these nodes holds the outputs of a Posted job? Each candidate is asked for chunk 0 and must open it against the
             // published root (a node that merely answers is not enough). The first one that does is printed as `worker = ADDR`, else

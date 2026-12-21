@@ -24,6 +24,7 @@ VEC = os.environ.get("TILED_VECTORS", "tests/vectors/tiled-v1.json")
 rng = random.Random(SEED)
 nrng = np.random.default_rng(SEED)
 G = json.load(open(VEC))["genesis"]
+C.CHAIN_ID = bytes.fromhex(G["chain_id"])
 hl = lambda b: list(b)
 mm = lambda x, y: np.rint(np.asarray(x, dtype=np.float64) @ np.asarray(y, dtype=np.float64)).astype(np.int64)
 
@@ -282,7 +283,7 @@ for it in range(COUNT):
         if rng.random() < 0.02:
             nonce += rng.choice([-1, 1])
         t = {"from": who, "nonce": max(nonce, 0), "fee": rng.choice([0, 0, 0, 1000, 10**14]), "kind": kind}
-        t["sig"] = C.priv(seed).sign(TR.tx_bytes(t)).hex()
+        t["sig"] = C.priv(seed).sign(C.sign_bytes(TR.tx_bytes(t))).hex()
         t["id"] = TR.tx_id(t).hex()
         txs.append(t)
         names.append(name)

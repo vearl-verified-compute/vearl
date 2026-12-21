@@ -1,4 +1,5 @@
 //! Chain: block validation, difficulty, cumulative work, miner (CPU or GPU) for the testnet.
+use crate::relock::Relock;
 use crate::crypto::*;
 use crate::state::*;
 use crate::types::*;
@@ -86,6 +87,9 @@ pub type GpuCache = ();
 /// - `Lwma`: LWMA-1 (Zawy) over 30 blocks [LIT]; unbiased in steady state, but a periodic miner slows it down (up to +28 %).
 /// - `Ema`: old rule (EMA 1/16, dt bounded to [T/2, 2T]); kept for comparison.
 /// - `Fixed`: no retargeting; TESTS and devnets where fast blocks are wanted.
+/// - `AsertRelative`: the same exponential rule as ASERT, applied from the PARENT block, the solve time counted for at most MAX_SOLVE. It carries no
+///   schedule from the first block: after the network has been stopped, blocks are not at the minimum difficulty until the lost time is caught up (testnet 1
+///   after 2026-11-19: about one block per second for weeks, which filled the disk of the seed). For the testnets after the first.
 /// (The order of the variants fixes their encoding in the genesis hash: any new variant goes AT THE END.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Retarget {
@@ -94,6 +98,16 @@ pub enum Retarget {
     Fixed,
     #[default]
     Asert,
+    AsertRelative,
+}
+
+/// Longest solve time that `AsertRelative` counts (30 blocks): a stop of the network makes the next block at most 2^((300-10)/900) = 1.25 times easier, and a
+/// real loss of computing power is still followed in about an hour.
+pub const MAX_SOLVE: u64 = 30 * BLOCK_TIME;
+
+/// Target after a block found `solve` seconds after its parent, with `AsertRelative`.
+pub fn asert_relative_target(parent_target: u64, solve: u64) -> u64 {
+    asert_core(parent_target, solve.clamp(1, MAX_SOLVE) as i128, 0, BLOCK_TIME, ASERT_HALFLIFE)
 }
 
 /// ASERT half-life: 900 s = 90 blocks of 10 s (chosen by simulation, docs/13 section 5: neutralises the periodic miner, reaction to jumps in
@@ -241,6 +255,8 @@ impl LightClient {
                 let (first, tip) = (self.hist[0], *self.hist.last().unwrap());
                 asert_core(first.1, tip.0 as i128 - (first.0 as i128 - BLOCK_TIME as i128), (self.hist.len() - 1) as u64, BLOCK_TIME, ASERT_HALFLIFE)
             }
+            // the first block has no parent block: its solve time counts as on schedule
+            Retarget::AsertRelative => asert_relative_target(self.target, if self.hist.len() < 2 { BLOCK_TIME } else { hd.timestamp - prev_ts }),
         };
         self.work += block_work(hd.target);
         self.tip = hd.hash();
@@ -262,6 +278,8 @@ pub struct GenesisConfig {
     pub target: u64,
     pub timing: Timing,
     pub retarget: Retarget,
+    /// Models of large-model jobs registered at genesis (docs/24): program and weights root. Empty = nothing added to the genesis hash.
+    pub models: Vec<crate::inferjob::ModelGenesis>,
 }
 
 /// Devnet genesis. The "faucet" keys are derived from PUBLIC seeds: testnet only.
@@ -269,7 +287,7 @@ pub fn devnet_genesis() -> GenesisConfig {
     let alloc = (100u8..103)
         .map(|s| (pubkey(&SigningKey::from_bytes(&[s; 32])), 1_000_000 * COIN))
         .collect();
-    GenesisConfig { params: WorkParams::TESTNET, alloc, ts: 1_700_000_000, target: u64::MAX / 2048, timing: Timing::default(), retarget: Retarget::default() }
+    GenesisConfig { params: WorkParams::TESTNET, alloc, ts: 1_700_000_000, target: u64::MAX / 2048, timing: Timing::default(), retarget: Retarget::default(), models: vec![] }
 }
 
 pub struct Chain {
@@ -343,7 +361,11 @@ impl Chain {
     pub fn from_config(c: &GenesisConfig) -> Self {
         let mut chain = Self::genesis(c.params, &c.alloc, c.ts, c.target);
         chain.state.timing = c.timing;
+        chain.state.chain_id = crate::net::genesis_hash(c);
         chain.retarget = c.retarget;
+        for m in &c.models {
+            chain.state.register_model(m.program.clone(), m.weights_root).expect("a genesis model must be well formed");
+        }
         chain.snaps.insert(0, (chain.state.clone(), chain.target));
         chain
     }
@@ -542,6 +564,8 @@ impl Chain {
             return Err("bad accounts_root".into());
         }
         let dt = hd.timestamp - self.tip_ts();
+        // the draw of the executors of a large-model job reads the hash of a block a few blocks after its submission
+        st.record_block_hash(hd.height, hd.hash());
         self.state = st;
         let ema = next_target(self.target, dt);
         self.blocks.push(block);
@@ -551,6 +575,7 @@ impl Chain {
             Retarget::Ema => ema,
             Retarget::Lwma => lwma_next_target(&self.blocks, ema),
             Retarget::Asert => asert_next_target(&self.blocks, ASERT_HALFLIFE).unwrap_or(self.target),
+            Retarget::AsertRelative => asert_relative_target(self.target, if self.blocks.len() < 2 { BLOCK_TIME } else { dt }),
         };
         let h = self.height();
         if h % SNAP_EVERY == 0 {
@@ -885,7 +910,7 @@ fn search_gpus(
                             SIGMA_DONE.fetch_add(sigs.len() as u64, Ordering::Relaxed);
                             // sorted by (sigma, tile): the first one is the lowest winning sigma and its first winning tile
                             if let Some(&(d, idx, jp)) = hits.first() {
-                                let mut b = best.lock().unwrap();
+                                let mut b = best.relock();
                                 if b.as_ref().map_or(true, |(n, _)| first + (d as u64) < *n) {
                                     *b = Some((first + d as u64, (idx, jp)));
                                 }
@@ -893,7 +918,7 @@ fn search_gpus(
                             }
                         }
                         Err(e) => {
-                            errors.lock().unwrap().push(format!("GPU #{gi}: error {e}"));
+                            errors.relock().push(format!("GPU #{gi}: error {e}"));
                             return;
                         }
                     }
@@ -913,5 +938,5 @@ fn search_gpus(
 /// Helper: builds a signed transaction with the account's current nonce.
 pub fn make_tx(chain: &Chain, sk: &SigningKey, fee: u64, kind: TxKind) -> SignedTx {
     let from = pubkey(sk);
-    SignedTx::new(Tx { from, nonce: chain.state.nonce(&from), fee, kind }, sk)
+    SignedTx::new_on(&chain.state.chain_id, Tx { from, nonce: chain.state.nonce(&from), fee, kind }, sk)
 }

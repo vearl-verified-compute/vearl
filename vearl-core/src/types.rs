@@ -50,6 +50,8 @@ pub enum TxKind {
     Prog(ProgTx),
     /// Level 2: Monte Carlo and rendering, audits by sampling (see l2.rs, docs/10).
     L2(crate::l2::L2Tx),
+    /// Large-model inference by blind re-execution and disputes (see inferjob.rs, docs/24).
+    Infer(crate::inferjob::InferTx),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -66,18 +68,33 @@ pub struct SignedTx {
     pub sig: Vec<u8>,
 }
 
+/// Domain of the message a transaction signature covers (version 2: the message also names the chain).
+pub const TX_SIGN_DOMAIN: &[u8] = b"vearl/tx/sign/v2\0";
+
+/// The exact bytes signed for a transaction on the chain `chain_id` (= genesis hash): domain || chain id || bincode(tx).
+/// A signature made for one chain is therefore worthless on any other chain (testnet, devnet, mainnet), even for the same account and nonce.
+pub fn tx_message(chain_id: &Hash, tx: &Tx) -> Vec<u8> {
+    [TX_SIGN_DOMAIN, &chain_id[..], &bincode::serialize(tx).unwrap()].concat()
+}
+
 impl SignedTx {
-    pub fn new(tx: Tx, sk: &ed25519_dalek::SigningKey) -> Self {
-        let msg = bincode::serialize(&tx).unwrap();
-        let sig = sign(sk, &msg);
+    /// Transaction for the chain `chain_id` (the genesis hash the node reports): what every wallet, tool and service must use.
+    pub fn new_on(chain_id: &Hash, tx: Tx, sk: &ed25519_dalek::SigningKey) -> Self {
+        let sig = sign(sk, &tx_message(chain_id, &tx));
         Self { tx, sig }
     }
-    /// Transaction signed by a POST-QUANTUM account (SLH-DSA, see pq.rs): `tx.from` must be `key.pubkey()`.
-    pub fn new_pq(tx: Tx, key: &crate::pq::PqKey) -> Self {
+    /// Same, signed by a POST-QUANTUM account (SLH-DSA, see pq.rs): `tx.from` must be `key.pubkey()`.
+    pub fn new_pq_on(chain_id: &Hash, tx: Tx, key: &crate::pq::PqKey) -> Self {
         assert_eq!(tx.from, key.pubkey(), "from != post-quantum key");
-        let msg = bincode::serialize(&tx).unwrap();
-        let sig = key.sign(&msg);
+        let sig = key.sign(&tx_message(chain_id, &tx));
         Self { tx, sig }
+    }
+    /// Transaction for an UNBOUND chain (all-zero chain id: `State::default()`, unit tests). A real node refuses it.
+    pub fn new(tx: Tx, sk: &ed25519_dalek::SigningKey) -> Self {
+        Self::new_on(&[0u8; 32], tx, sk)
+    }
+    pub fn new_pq(tx: Tx, key: &crate::pq::PqKey) -> Self {
+        Self::new_pq_on(&[0u8; 32], tx, key)
     }
     pub fn id(&self) -> Hash {
         h("vearl/tx/v1", &[&bincode::serialize(self).unwrap()])

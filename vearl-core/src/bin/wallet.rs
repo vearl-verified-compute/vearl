@@ -147,12 +147,13 @@ fn main() {
             }
             println!("Sending {} VRL (fee {}) from {} to {}", fmt_amount(amount), fmt_amount(fee), ks_addr, address_of(&to));
             let tx0 = Tx { from, nonce: next_nonce, fee, kind: TxKind::Transfer { to, amount } };
+            let cid = vearl_core::net::chain_id(&node).unwrap_or_else(|e| die(&e.to_string()));
             let tx = match &pqk {
                 Some(k) => {
                     println!("Post-quantum SLH-DSA signature (7.8 KiB, about 2 s)...");
-                    SignedTx::new_pq(tx0, k)
+                    SignedTx::new_pq_on(&cid, tx0, k)
                 }
-                None => SignedTx::new(tx0, &sk),
+                None => SignedTx::new_on(&cid, tx0, &sk),
             };
             match request(&node, &Msg::NewTx(tx.clone())).unwrap_or_else(|e| die(&e.to_string())) {
                 Msg::Ack { ok: true, .. } => println!("Transaction accepted by the node: {}", tx.id().iter().map(|b| format!("{b:02x}")).collect::<String>()),

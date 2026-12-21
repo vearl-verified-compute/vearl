@@ -161,7 +161,7 @@ class Market:
     # ---------- transactions ----------
     def apply_tx(self, t, height, ts, miner):
         try:
-            Ed25519PublicKey.from_public_bytes(bytes.fromhex(t["from"])).verify(bytes.fromhex(t["sig"]), tx_bytes(t))
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(t["from"])).verify(bytes.fromhex(t["sig"]), C.sign_bytes(tx_bytes(t)))
         except (InvalidSignature, ValueError):
             raise Invalid("signature")
         if self.nonce.get(t["from"], 0) != t["nonce"]:
@@ -474,13 +474,14 @@ def mine(m, miner, cls, txs, ts):
 def signed(m, seed, kind, nonce=None, fee=0):
     who = C.pub_hex(seed)
     t = {"from": who, "nonce": m.nonce.get(who, 0) if nonce is None else nonce, "fee": fee, "kind": kind}
-    t["sig"] = C.priv(seed).sign(tx_bytes(t)).hex()
+    t["sig"] = C.priv(seed).sign(C.sign_bytes(tx_bytes(t))).hex()
     t["id"] = tx_id(t).hex()
     return t
 
 
 def main(path):
     V = json.load(open(path))
+    C.CHAIN_ID = bytes.fromhex(V["genesis"]["chain_id"])   # the chain id (genesis hash) every transaction signature covers
     bad = 0
 
     def chk(name, got, want):

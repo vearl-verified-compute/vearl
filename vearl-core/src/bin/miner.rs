@@ -599,6 +599,7 @@ fn start_jobs_node(env: &Env, cfg: &Value, devnet: bool, gpu_ok: bool, address: 
     }
     a.extend(["--worker".into(), "--no-native".into(), "--max-jobs".into(), cfg["max_jobs"].as_u64().unwrap_or(1).to_string()]);
     a.extend(models_args(env, cfg, devnet));
+    a.extend(infer_args(env, cfg));
     a.extend(["--data-dir".into(), env.path("data").display().to_string(), "--log-file".into(), env.path("jobs.log").display().to_string()]);
     let node_path = env.path(&exe("node"));
     let mut c = Command::new(&node_path);
@@ -657,6 +658,27 @@ fn sha256_file(p: &Path) -> io::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// A NEW private folder in the temporary area (0700 on Unix; a name that already exists is never reused). The files of an update used to have names that
+/// anybody could guess (`/tmp/vearl_update_check.json`, `/tmp/vearl-run-<pid>`): on a shared machine another user could plant a link there, or replace the
+/// downloaded program between the hash check and its start.
+fn private_tmp_dir(tag: &str) -> io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    for _ in 0..20 {
+        let d = base.join(format!("{tag}-{}-{:016x}", std::process::id(), rand::random::<u64>()));
+        #[cfg(unix)]
+        let made = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&d)
+        };
+        #[cfg(not(unix))]
+        let made = std::fs::create_dir(&d);
+        if made.is_ok() {
+            return Ok(d);
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::Other, "cannot create a private temporary folder"))
+}
+
 fn curl_get(url: &str, out: &Path, resume: bool) -> Result<(), String> {
     let mut c = Command::new("curl");
     c.args(["-fL", "--silent", "--show-error", "--retry", "3", "--connect-timeout", "20"]);
@@ -667,6 +689,16 @@ fn curl_get(url: &str, out: &Path, resume: bool) -> Result<(), String> {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(format!("download of {url} failed (curl exit code {})", s.code().unwrap_or(-1))),
         Err(e) => Err(format!("cannot run curl ({e}): download {url} by hand into the \"models\" folder")),
+    }
+}
+
+/// Download of a signed release: https only, also after a redirection (a redirect to plain http would let anybody on the path serve another file; the hash
+/// would still catch it, but the program should not even try).
+fn curl_get_https(url: &str, out: &Path) -> Result<(), String> {
+    match Command::new("curl").args(["-fL", "--silent", "--show-error", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--connect-timeout", "20", "-o"]).arg(out).arg(url).status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("download of {url} failed (curl exit code {})", s.code().unwrap_or(-1))),
+        Err(e) => Err(format!("cannot run curl ({e})")),
     }
 }
 
@@ -693,9 +725,10 @@ fn detect_platform() -> &'static str {
 /// for this platform, None if already up to date or the check fails (no network, etc.).
 fn fetch_update() -> Option<UpdateInfo> {
     let pubkey = UPDATE_PUBKEY?;
-    let tmp = std::env::temp_dir().join("vearl_update_check.json");
+    let dir = private_tmp_dir("vearl-upd").ok()?;
+    let tmp = dir.join("latest.json");
     let ok = Command::new("curl")
-        .args(["-fsSL", "--max-time", "5", "-o"])
+        .args(["-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-time", "5", "-o"])
         .arg(&tmp)
         .arg(UPDATE_URL)
         .stdout(Stdio::null())
@@ -703,11 +736,11 @@ fn fetch_update() -> Option<UpdateInfo> {
         .status()
         .map_or(false, |s| s.success());
     if !ok {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir_all(&dir);
         return None;
     }
     let body = std::fs::read_to_string(&tmp).ok();
-    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_dir_all(&dir);
     manifest_update(body?.trim(), pubkey, MINER_TAG, detect_platform())
 }
 
@@ -739,31 +772,30 @@ fn manifest_update(body: &str, pubkey: &str, current: &str, platform: &str) -> O
 /// The launcher (vearl-miner on disk) is NEVER modified: it stays at MINER_TAG permanently.
 /// Nothing persists after the session ends — the temp binary is always deleted.
 fn auto_update(info: UpdateInfo) {
-    let tmp_exe = std::env::temp_dir().join(if WINDOWS {
-        format!("vearl-run-{}.exe", std::process::id())
-    } else {
-        format!("vearl-run-{}", std::process::id())
-    });
-    let _ = std::fs::remove_file(&tmp_exe);
+    let Ok(upd_dir) = private_tmp_dir("vearl-run") else {
+        println!("[update] no private temporary folder: update cancelled.");
+        return;
+    };
+    let tmp_exe = upd_dir.join(if WINDOWS { "vearl-run.exe" } else { "vearl-run" });
 
     println!("[update] {} → {} — downloading...", MINER_TAG, info.tag);
     let _ = io::stdout().flush();
 
-    if let Err(e) = curl_get(&info.bin_url, &tmp_exe, false) {
+    if let Err(e) = curl_get_https(&info.bin_url, &tmp_exe) {
         println!("[update] download failed: {e}");
-        let _ = std::fs::remove_file(&tmp_exe);
+        let _ = std::fs::remove_dir_all(&upd_dir);
         return;
     }
     match sha256_file(&tmp_exe) {
         Ok(h) if h.eq_ignore_ascii_case(&info.sha256) => {}
         Ok(_) => {
             println!("[update] verification failed (SHA-256 mismatch). Cancelled.");
-            let _ = std::fs::remove_file(&tmp_exe);
+            let _ = std::fs::remove_dir_all(&upd_dir);
             return;
         }
         Err(e) => {
             println!("[update] verification failed: {e}. Cancelled.");
-            let _ = std::fs::remove_file(&tmp_exe);
+            let _ = std::fs::remove_dir_all(&upd_dir);
             return;
         }
     }
@@ -789,13 +821,12 @@ fn auto_update(info: UpdateInfo) {
         if let Some(ref dir) = launcher_dir {
             let _ = std::env::set_current_dir(dir);
         }
-        // Delete temp before exec: Linux keeps the inode open until the process exits, so the
-        // file disappears from the filesystem immediately but the binary keeps running normally.
-        let _ = std::fs::remove_file(&tmp_exe);
+        // The program is started from its own private folder (the path must still exist at the moment of the exec: the file used to be deleted BEFORE it,
+        // which made every update fail on Linux). The new process deletes the folder as soon as it runs (`VEARL_UPDATE_CLEANUP`, see `main`).
         use std::os::unix::process::CommandExt;
-        let e = Command::new(&tmp_exe).args(&args).exec(); // replaces this process in-place
+        let e = Command::new(&tmp_exe).args(&args).env("VEARL_UPDATE_CLEANUP", &upd_dir).exec(); // replaces this process in-place
         println!("[update] start failed: {e}");
-        // If exec failed the file is already deleted, nothing to clean up.
+        let _ = std::fs::remove_dir_all(&upd_dir);
     }
     #[cfg(windows)]
     {
@@ -831,12 +862,12 @@ fn auto_update(info: UpdateInfo) {
                     }
                 }
                 let _ = child.wait();
-                let _ = std::fs::remove_file(&tmp_exe);
+                let _ = std::fs::remove_dir_all(&upd_dir);
                 std::process::exit(0);
             }
             Err(e) => {
                 println!("[update] start failed: {e}.");
-                let _ = std::fs::remove_file(&tmp_exe);
+                let _ = std::fs::remove_dir_all(&upd_dir);
             }
         }
     }
@@ -913,6 +944,161 @@ fn models_sync(env: &Env, source: Option<&str>) -> Result<(usize, usize), String
         }
     }
     Ok((ready, packs.len()))
+}
+
+/// The verified-inference models (docs/24): files of 4-6 GB cut in parts by `tools/model_dist.py make`, listed in `models-infer.json`. Nothing
+/// is trusted from the download: each part and the joined file are checked against the SHA-256 of the manifest, and the node recomputes the
+/// model id from the file (a model that is not in the genesis is never served), so a swapped file is useless, never dangerous. Where the files
+/// are hosted is not decided in the code: `--from` or VEARL_INFER_MODELS_URL name the manifest (https address or folder).
+const INFER_MAX_MODEL: u64 = 16 << 30;
+
+fn infer_name_ok(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 40 && n.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+}
+
+/// Downloads (or copies) the parts of the listed models into `<home>/infer`, joins them into `NAME.vmodel` and checks them. `names` empty = all of
+/// the manifest. Returns the names of the models that are ready.
+fn infer_sync(env: &Env, source: Option<&str>, names: &[String]) -> Result<Vec<String>, String> {
+    let dir = env.path("infer");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let src = source.map(String::from).or_else(|| std::env::var("VEARL_INFER_MODELS_URL").ok()).ok_or("no source: the AI models are not hosted yet. Give the manifest with --from (folder or https address) or VEARL_INFER_MODELS_URL")?;
+    let remote = src.starts_with("https://");
+    let (text, base) = if remote {
+        let tmp = dir.join("models-infer.json.part");
+        curl_get(&src, &tmp, false)?;
+        let t = std::fs::read_to_string(&tmp).map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&tmp);
+        (t?, src[..src.rfind('/').map_or(src.len(), |i| i + 1)].to_string())
+    } else {
+        let p = PathBuf::from(&src);
+        let f = if p.is_dir() { p.join("models-infer.json") } else { p };
+        (std::fs::read_to_string(&f).map_err(|e| format!("cannot read {}: {e}", f.display()))?, f.parent().map(|d| d.display().to_string()).unwrap_or_default())
+    };
+    let man: Value = serde_json::from_str(&text).map_err(|e| format!("the list of AI models is not valid: {e}"))?;
+    let models = man["models"].as_object().ok_or("the list has no \"models\"")?;
+    let hex64 = |h: &str| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit());
+    let mut ready = vec![];
+    for (name, m) in models {
+        if !infer_name_ok(name) || (!names.is_empty() && !names.contains(name)) {
+            continue;
+        }
+        let (bytes, sha) = (m["bytes"].as_u64().unwrap_or(0), m["sha256"].as_str().unwrap_or(""));
+        let parts = m["parts"].as_array().cloned().unwrap_or_default();
+        let part_ok = |p: &Value| {
+            let f = p["file"].as_str().unwrap_or("");
+            !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) && !f.starts_with('.') && hex64(p["sha256"].as_str().unwrap_or("")) && p["bytes"].as_u64().map_or(false, |b| b > 0 && b <= 2 << 30)
+        };
+        if bytes == 0 || bytes > INFER_MAX_MODEL || !hex64(sha) || parts.is_empty() || parts.len() > 16 || !parts.iter().all(part_ok) || parts.iter().map(|p| p["bytes"].as_u64().unwrap_or(0)).sum::<u64>() != bytes {
+            println!("[infer] {name}: the entry of the list is not valid, skipped");
+            continue;
+        }
+        let dest = dir.join(format!("{name}.vmodel"));
+        if dest.metadata().map_or(false, |x| x.len() == bytes) && sha256_file(&dest).map_or(false, |h| h.eq_ignore_ascii_case(sha)) {
+            ready.push(name.clone());
+            continue;
+        }
+        println!("[infer] {name}: installing {} MiB in {} part(s)...", bytes >> 20, parts.len());
+        let mid_base = m["base"].as_str().filter(|b| b.starts_with("https://")).map(|b| format!("{}/", b.trim_end_matches('/'))).unwrap_or(base.clone());
+        let mut failed = false;
+        for p in &parts {
+            let (file, psha, pbytes) = (p["file"].as_str().unwrap_or(""), p["sha256"].as_str().unwrap_or(""), p["bytes"].as_u64().unwrap_or(0));
+            let local = dir.join(file);
+            let good = |f: &Path| f.metadata().map_or(false, |x| x.len() == pbytes) && sha256_file(f).map_or(false, |h| h.eq_ignore_ascii_case(psha));
+            if good(&local) {
+                continue;
+            }
+            let part = dir.join(format!("{file}.part"));
+            if part.metadata().map_or(false, |x| x.len() > pbytes) {
+                let _ = std::fs::remove_file(&part);
+            }
+            let got = if remote || mid_base.starts_with("https://") {
+                if part.metadata().map_or(false, |x| x.len() == pbytes) { Ok(()) } else { curl_get(&format!("{mid_base}{file}"), &part, true) }
+            } else {
+                std::fs::copy(PathBuf::from(&mid_base).join(file), &part).map(|_| ()).map_err(|e| format!("cannot copy {file}: {e}"))
+            };
+            if let Err(e) = got {
+                println!("[infer] {name}: {e}");
+                failed = true;
+                break;
+            }
+            if !good(&part) {
+                let _ = std::fs::remove_file(&part);
+                println!("[infer] {name}: {file} does not match its SHA-256, removed");
+                failed = true;
+                break;
+            }
+            if std::fs::rename(&part, &local).is_err() {
+                failed = true;
+                break;
+            }
+        }
+        if failed {
+            continue;
+        }
+        // join the parts, check the whole, then rename: the node only ever sees a complete model
+        let tmp = dir.join(format!("{name}.vmodel.part"));
+        let joined = (|| -> io::Result<()> {
+            let mut out = std::fs::File::create(&tmp)?;
+            for p in &parts {
+                let mut f = std::fs::File::open(dir.join(p["file"].as_str().unwrap_or("")))?;
+                io::copy(&mut f, &mut out)?;
+            }
+            Ok(())
+        })();
+        if joined.is_err() || !sha256_file(&tmp).map_or(false, |h| h.eq_ignore_ascii_case(sha)) {
+            let _ = std::fs::remove_file(&tmp);
+            println!("[infer] {name}: the joined file does not match its SHA-256, removed");
+            continue;
+        }
+        if std::fs::rename(&tmp, &dest).is_ok() {
+            for p in &parts {
+                let _ = std::fs::remove_file(dir.join(p["file"].as_str().unwrap_or("")));
+            }
+            ready.push(name.clone());
+            println!("[infer] {name}: installed and checked");
+        }
+    }
+    Ok(ready)
+}
+
+/// Node arguments for the AI models the miner chose to serve (`miner.json`: "infer_models": ["name", ...], opt-in because a model takes 4-6 GB of RAM
+/// and a bond of 5 VRL). Only models that are installed and complete are passed.
+fn infer_args(env: &Env, cfg: &Value) -> Vec<String> {
+    let mut a = vec![];
+    for n in cfg["infer_models"].as_array().cloned().unwrap_or_default() {
+        let Some(n) = n.as_str().filter(|n| infer_name_ok(n)) else { continue };
+        let f = env.path("infer").join(format!("{n}.vmodel"));
+        if f.is_file() {
+            a.extend(["--infer-model".into(), f.display().to_string()]);
+        } else {
+            println!("[infer] {n}: not installed, skipped (run \"vearl-miner infer-models --from MANIFEST {n}\")");
+        }
+    }
+    if !a.is_empty() && cfg["infer_watch"].as_bool().unwrap_or(false) {
+        a.push("--infer-watch".into());
+    }
+    a
+}
+
+/// `vearl-miner infer-models [--from MANIFEST] [NAME ...]`: installs the AI models and turns them on in `miner.json`.
+fn infer_command(env: &Env, from: Option<&str>, names: &[String]) {
+    match infer_sync(env, from, names) {
+        Ok(ready) if !ready.is_empty() => {
+            let path = env.path("miner.json");
+            let mut cfg = load_json(&path).unwrap_or_else(|| json!({}));
+            let mut chosen: Vec<String> = cfg["infer_models"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            for n in &ready {
+                if !chosen.contains(n) {
+                    chosen.push(n.clone());
+                }
+            }
+            cfg["infer_models"] = json!(chosen);
+            std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap_or_else(|e| die(&format!("cannot save miner.json: {e}")));
+            println!("{} AI model(s) ready and turned on: {}. Each needs 4-6 GB of RAM and a bond of 5 VRL in the miner wallet; the miner serves them at its next start.", ready.len(), chosen.join(", "));
+        }
+        Ok(_) => println!("No AI model installed."),
+        Err(e) => die(&e),
+    }
 }
 
 /// Paid jobs: the models are installed in advance (`<home>/models`), the node loads them and a client then sends no weights. The download
@@ -1051,6 +1237,14 @@ fn solo_checks(env: &Env, devnet: bool) -> Result<Option<PathBuf>, String> {
 // ------------------------------------------------------------------ main
 
 fn main() {
+    // started by the self-update from its private folder: the folder is not needed any more (a running program can be deleted on Unix)
+    if let Some(d) = std::env::var_os("VEARL_UPDATE_CLEANUP") {
+        let d = PathBuf::from(d);
+        if std::env::current_exe().map_or(false, |e| e.starts_with(&d)) && d.file_name().map_or(false, |n| n.to_string_lossy().starts_with("vearl-run-")) {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        std::env::remove_var("VEARL_UPDATE_CLEANUP");
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |n: &str| args.iter().any(|a| a == n);
     if flag("--help") || flag("-h") {
@@ -1109,6 +1303,20 @@ fn main() {
 
     if cmd == "models" {
         models_command(&env, opt("--from").as_deref());
+        return;
+    }
+    if cmd == "infer-models" {
+        // the names come after the command word, the options are not names
+        let mut names = vec![];
+        let mut it = args.iter().skip_while(|a| a.as_str() != "infer-models").skip(1);
+        while let Some(a) = it.next() {
+            if ["--home", "--from"].contains(&a.as_str()) {
+                it.next();
+            } else if !a.starts_with("--") {
+                names.push(a.clone());
+            }
+        }
+        infer_command(&env, opt("--from").as_deref(), &names);
         return;
     }
 
@@ -1245,6 +1453,7 @@ fn main() {
     if cfg["worker"].as_bool().unwrap_or(true) {
         a.extend(["--worker".into(), "--max-jobs".into(), cfg["max_jobs"].as_u64().unwrap_or(1).to_string()]);
         a.extend(models_args(&env, &cfg, devnet));
+        a.extend(infer_args(&env, &cfg));
     }
     a.extend(["--data-dir".into(), env.path("data").display().to_string(), "--log-file".into(), env.path("miner.log").display().to_string()]);
     if let Ok((qpath, quantus_cuda)) = &qm {

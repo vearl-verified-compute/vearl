@@ -20,7 +20,7 @@ fn key(seed: u8) -> SigningKey {
 
 fn genesis() -> GenesisConfig {
     let alloc: Vec<(PubKey, u64)> = [10u8, 11, 12].iter().map(|s| (pubkey(&key(*s)), 1000 * COIN)).collect();
-    GenesisConfig { params: P, alloc, ts: 1_000, target: u64::MAX / 16, timing: Timing::default(), retarget: Retarget::Fixed }
+    GenesisConfig { params: P, alloc, ts: 1_000, target: u64::MAX / 16, timing: Timing::default(), retarget: Retarget::Fixed, models: vec![] }
 }
 
 /// A small chain: Native blocks with transfers, one job mined by its worker.

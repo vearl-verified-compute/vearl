@@ -66,7 +66,7 @@ fn three_nodes_propagate_blocks_and_transactions() {
         m => panic!("{m:?}"),
     };
     let before = b.shared.node.lock().unwrap().chain.state.balance(&pubkey(&bob));
-    let tx = SignedTx::new(Tx { from: pubkey(&alice), nonce, fee: COIN / 10, kind: TxKind::Transfer { to: pubkey(&bob), amount: 5 * COIN } }, &alice);
+    let tx = SignedTx::new_on(&c.shared.genesis_hash, Tx { from: pubkey(&alice), nonce, fee: COIN / 10, kind: TxKind::Transfer { to: pubkey(&bob), amount: 5 * COIN } }, &alice);
     assert!(matches!(request(&c.addr, &Msg::NewTx(tx)).unwrap(), Msg::Ack { ok: true, .. }));
     wait("transfer applied on b", 30, || b.shared.node.lock().unwrap().chain.state.balance(&pubkey(&bob)) == before + 5 * COIN);
     for n in [&a, &b, &c] {
@@ -149,7 +149,8 @@ fn submit_job(client: &SigningKey, passive: &NodeHandle, worker: &NodeHandle, cm
     let id = job_id(&pubkey(client), nonce, &cm.a_root(), &cm.b_root());
     assert!(matches!(request(&worker.addr, &Msg::PutJob { a: cm.a.clone(), b: cm.b.clone() }).unwrap(), Msg::Ack { ok: true, .. }));
     let height = passive.height();
-    let tx = SignedTx::new(
+    let tx = SignedTx::new_on(
+        &passive.shared.genesis_hash,
         Tx { from: pubkey(client), nonce, fee: 0, kind: TxKind::SubmitJob { a_root: cm.a_root(), b_root: cm.b_root(), escrow: 40 * COIN, deadline: height + 500 } },
         client,
     );
@@ -180,7 +181,7 @@ fn compute_market_end_to_end_honest_worker_is_paid() {
         Msg::Account { next_nonce, .. } => next_nonce,
         m => panic!("{m:?}"),
     };
-    let accept = SignedTx::new(Tx { from: pubkey(&client), nonce, fee: 0, kind: TxKind::Accept { job_id: id } }, &client);
+    let accept = SignedTx::new_on(&passive.shared.genesis_hash, Tx { from: pubkey(&client), nonce, fee: 0, kind: TxKind::Accept { job_id: id } }, &client);
     assert!(matches!(request(&passive.addr, &Msg::NewTx(accept)).unwrap(), Msg::Ack { ok: true, .. }));
     wait("job settled", 60, || job_status(&passive.addr, id) == "Settled");
     for n in [&worker, &passive] {
@@ -243,7 +244,7 @@ fn compute_market_end_to_end_cheating_worker_is_slashed_by_fraud_proof() {
         Msg::Account { next_nonce, .. } => next_nonce,
         m => panic!("{m:?}"),
     };
-    let tx = SignedTx::new(Tx { from: pubkey(&client), nonce, fee: 0, kind: TxKind::Fraud(proof) }, &client);
+    let tx = SignedTx::new_on(&passive.shared.genesis_hash, Tx { from: pubkey(&client), nonce, fee: 0, kind: TxKind::Fraud(proof) }, &client);
     assert!(matches!(request(&passive.addr, &Msg::NewTx(tx)).unwrap(), Msg::Ack { ok: true, .. }));
     wait("worker slashed", 60, || job_status(&passive.addr, id) == "Slashed");
     for n in [&worker, &passive] {
@@ -275,6 +276,57 @@ fn chain_survives_restart_from_disk_and_torn_writes_are_dropped() {
     assert_eq!(block_hash_at(&b, h - 1), Some(hash));
     assert!(b.shared.node.lock().unwrap().chain.check_supply_invariant());
     b.stop();
+    let saved = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().contains("rejected-")).collect()
+    };
+    assert_eq!(std::fs::read(&saved(&dir)[0]).unwrap(), [9, 0, 0, 0, 1, 2], "the fragment is kept aside, not thrown away");
+
+    // a block damaged in the MIDDLE of the file (full disk): the blocks after it are set aside, none of them disappears without a trace
+    for f in saved(&dir) {
+        std::fs::remove_file(f).unwrap();
+    }
+    let path = dir.join("chain.bin");
+    let mut bytes = std::fs::read(&path).unwrap();
+    let mut at = 0;
+    for _ in 0..3 {
+        at += 4 + u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    }
+    bytes[at + 20] ^= 0xff; // inside block 3
+    std::fs::write(&path, &bytes).unwrap();
+    let c = node_with(vec![], None, None, Some(dir.clone()));
+    assert_eq!(c.height(), 3);
+    c.stop();
+    let tail = std::fs::read(&saved(&dir)[0]).unwrap();
+    assert_eq!(tail, bytes[at..], "everything after the last good block is in the side file");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes[..at]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_reorganisation_rewrites_only_the_end_of_the_block_file() {
+    let dir = std::env::temp_dir().join(format!("vearl-test-{}", rand::random::<u64>()));
+    // a short branch of its own, on disk
+    let a = node_with(vec![], Some(1), None, Some(dir.clone()));
+    wait("a mine", 30, || a.height() >= 3);
+    a.stop();
+    std::thread::sleep(Duration::from_millis(300));
+    // a longer branch elsewhere
+    let b = node_with(vec![], Some(2), None, None);
+    wait("b mines more", 60, || b.height() >= 14);
+    // the node with the files comes back, sees the longer branch and switches to it
+    let a2 = node_with(vec![b.addr.clone()], None, None, Some(dir.clone()));
+    wait("a2 adopts b", 60, || a2.height() >= 14 && block_hash_at(&a2, 13) == block_hash_at(&b, 13));
+    b.stop();
+    std::thread::sleep(Duration::from_millis(500));
+    let (h, tip) = (a2.height(), block_hash_at(&a2, a2.height() - 1));
+    a2.stop();
+    assert!(!dir.join("chain.tmp").exists(), "no full copy of the chain is written");
+    // what is on disk is exactly the adopted chain
+    let a3 = node_with(vec![], None, None, Some(dir.clone()));
+    assert_eq!(a3.height(), h);
+    assert_eq!(block_hash_at(&a3, h - 1), tip);
+    assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().contains("rejected-")), "nothing had to be set aside");
+    a3.stop();
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -349,7 +401,7 @@ fn spam_of_invalid_transactions_gets_the_peer_disconnected() {
     let evil = SigningKey::from_bytes(&[55; 32]); // account without funds: fees impossible
     let mut closed = false;
     for i in 0..60u64 {
-        let tx = SignedTx::new(Tx { from: pubkey(&evil), nonce: i, fee: COIN, kind: TxKind::Transfer { to: [1u8; 32], amount: 1 } }, &evil);
+        let tx = SignedTx::new_on(&n.shared.genesis_hash, Tx { from: pubkey(&evil), nonce: i, fee: COIN, kind: TxKind::Transfer { to: [1u8; 32], amount: 1 } }, &evil);
         if c.send(&Msg::NewTx(tx)).is_err() {
             closed = true;
             break;
@@ -379,13 +431,13 @@ fn a_node_that_does_not_mine_evicts_the_transactions_that_can_never_go_through()
         m => panic!("{m:?}"),
     };
     // admitted (signature, nonce and fee are fine) but it can never be applied: more than the balance
-    let impossible = SignedTx::new(Tx { from: pubkey(&alice), nonce, fee: 0, kind: TxKind::Transfer { to: [7u8; 32], amount: u64::MAX / 4 } }, &alice);
-    let after = SignedTx::new(Tx { from: pubkey(&alice), nonce: nonce + 1, fee: 0, kind: TxKind::Transfer { to: [7u8; 32], amount: 1 } }, &alice);
+    let impossible = SignedTx::new_on(&n.shared.genesis_hash, Tx { from: pubkey(&alice), nonce, fee: 0, kind: TxKind::Transfer { to: [7u8; 32], amount: u64::MAX / 4 } }, &alice);
+    let after = SignedTx::new_on(&n.shared.genesis_hash, Tx { from: pubkey(&alice), nonce: nonce + 1, fee: 0, kind: TxKind::Transfer { to: [7u8; 32], amount: 1 } }, &alice);
     assert!(matches!(request(&n.addr, &Msg::NewTx(impossible)).unwrap(), Msg::Ack { ok: true, .. }));
     assert!(matches!(request(&n.addr, &Msg::NewTx(after)).unwrap(), Msg::Ack { ok: true, .. }));
     assert_eq!(n.shared.node.lock().unwrap().mempool.len(), 2);
     // the same nonce again is refused while the first one is pending
-    let again = SignedTx::new(Tx { from: pubkey(&alice), nonce, fee: 0, kind: TxKind::Transfer { to: [8u8; 32], amount: 1 } }, &alice);
+    let again = SignedTx::new_on(&n.shared.genesis_hash, Tx { from: pubkey(&alice), nonce, fee: 0, kind: TxKind::Transfer { to: [8u8; 32], amount: 1 } }, &alice);
     assert!(matches!(request(&n.addr, &Msg::NewTx(again.clone())).unwrap(), Msg::Ack { ok: false, .. }));
     wait("the stuck transactions are evicted by a node that does not mine", 60, || n.shared.node.lock().unwrap().mempool.is_empty());
     // and the sender is free again
@@ -444,7 +496,7 @@ fn client_tx(node: &NodeHandle, client: &SigningKey, kind: TxKind) -> Msg {
         Msg::Account { next_nonce, .. } => next_nonce,
         m => panic!("{m:?}"),
     };
-    let tx = SignedTx::new(Tx { from: pubkey(client), nonce, fee: 0, kind }, client);
+    let tx = SignedTx::new_on(&node.shared.genesis_hash, Tx { from: pubkey(client), nonce, fee: 0, kind }, client);
     request(&node.addr, &Msg::NewTx(tx)).unwrap()
 }
 
@@ -1418,7 +1470,7 @@ fn model_jobs_spread_over_the_workers_that_hold_their_data() {
     // each result is served by the worker that computed it (the client asks them in turn, as `vearl-cli infer` does)
     for id in &ids {
         let served = [&w1, &w2].iter().filter(|w| matches!(request(&w.addr, &Msg::GetOp { job: *id, op: 0 }), Ok(Msg::OpData { .. }))).count();
-        assert_eq!(served, 1, "exactly one worker serves the result of a job");
+        assert_eq!(served, 1, "exactly one worker serves the result of a job (served by {served}, {:?})", passive.shared.node.lock().unwrap().chain.state.progs.get(id).map(|j| format!("{:?}", j.status).chars().take(60).collect::<String>()));
     }
     for node in [&w1, &w2, &passive] {
         node.stop();

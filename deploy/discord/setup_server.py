@@ -26,7 +26,7 @@ ROLES = [
 ]
 
 SITE, PAPER, MAIL = "https://vearl.org", "https://vearl.org/whitepaper", "contact@vearl.org"
-DISCORD = "https://discord.gg/vearl"
+DISCORD = "https://discord.com/invite/8UxEtX9mE4"
 
 WELCOME = (
     "**Welcome to Vearl.**\n\n"

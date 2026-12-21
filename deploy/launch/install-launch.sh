@@ -5,8 +5,8 @@
 # systemd timer (every minute, plus one tick at the launch time), and runs the read-only check on the server.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-KEY="-i ${VEARL_SSH_KEY:-$HOME/.ssh/id_ed25519_vps_new} -o IdentitiesOnly=yes"
-HOST=${VEARL_SSH_HOST:-root@103.89.12.219}
+KEY="-i ${VEARL_SSH_KEY:-$HOME/.ssh/id_ed25519} -o IdentitiesOnly=yes"
+HOST=${VEARL_SSH_HOST:?set VEARL_SSH_HOST, for example root@your-server}
 OUT=$(mktemp -d); trap 'rm -rf "$OUT"' EXIT
 mkdir -p "$OUT/faucet"
 cp site/faucet/index.html "$OUT/faucet/index.html"

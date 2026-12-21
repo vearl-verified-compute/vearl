@@ -664,6 +664,7 @@ class Gateway:
 def make_handler(gw):
     class H(BaseHTTPRequestHandler):
         server_version = "vearl-gateway"
+        timeout = 20  # a client that sends its request slowly (or not at all) frees its thread after 20 s
         sys_version = ""
 
         def log_message(self, fmt, *args):

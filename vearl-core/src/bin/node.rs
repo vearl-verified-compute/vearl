@@ -14,7 +14,9 @@
 //! --relay: relay node (the seed): workers that dial it from behind a router are reachable through it for the audit of their jobs (docs/21)
 //! --max-inbound N / --max-per-ip N / --max-per-subnet N / --max-conns N: admission limits (default 24 peers, 2 per IP, 4 per /16, 256 connections of every kind); a public seed raises them (deploy/systemd). Wallets and tools are not peers: only --max-conns and the per-IP connection limit apply to them
 //! --cheat-act: TEST ONLY, wrong activation at layer 0 of an inference job
+//! --infer-model FILE (repeatable) [--infer-bond VRL] [--infer-watch]: large-model jobs (docs/24): the node runs this model file, declares itself a holder with this bond (default 5 VRL), computes the traces it is drawn for, answers disputes; --infer-watch also recomputes agreed jobs to challenge a wrong one; --infer-cheat-op N: TEST ONLY
 //! (keys derived from PUBLIC seeds: testnet only, never real funds)
+use vearl_core::relock::Relock;
 use ed25519_dalek::SigningKey;
 use vearl_core::api::spawn_api;
 use vearl_core::chain::devnet_genesis;
@@ -127,6 +129,8 @@ fn main() {
     let mut relay = false;
     // admission limits (0 = the default of net.rs: 24 peers, 2 per IP, 4 per /16, 256 connections of every kind)
     let (mut max_inbound, mut max_per_ip, mut max_per_subnet, mut max_conns) = (0usize, 0usize, 0usize, 0usize);
+    // large-model jobs (docs/24)
+    let (mut infer_models, mut infer_bond, mut infer_watch, mut infer_cheat_op) = (Vec::<std::path::PathBuf>::new(), 5 * vearl_core::state::COIN, false, None::<usize>);
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -170,6 +174,10 @@ fn main() {
             "--cheat-elem" => cheat_elem = true,
             "--cheat-col" => cheat_col = true,
             "--cheat-l2" => cheat_l2 = true,
+            "--infer-model" => infer_models.push(std::path::PathBuf::from(it.next().expect("--infer-model FILE"))),
+            "--infer-bond" => infer_bond = (it.next().expect("--infer-bond VRL").parse::<f64>().expect("number") * vearl_core::state::COIN as f64) as u64,
+            "--infer-watch" => infer_watch = true,
+            "--infer-cheat-op" => infer_cheat_op = Some(it.next().expect("--infer-cheat-op N").parse().expect("integer")),
             "--cheat-garbage" => cheat_garbage = true,
             "--no-native" => no_native = true,
             "--models-dir" => models_dir = Some(std::path::PathBuf::from(it.next().expect("--models-dir DIR"))),
@@ -248,6 +256,19 @@ fn main() {
     })
     .expect("bind");
     eprintln!("[node] listening on {} (gpu={gpu}, worker={worker}, height at start={})", handle.addr, handle.height());
+    if !infer_models.is_empty() {
+        assert!(worker, "--infer-model goes with --worker (and a funded --miner-wallet: the bond)");
+        let mut w = vearl_core::inferworker::InferWorker::default();
+        w.bond = infer_bond;
+        w.cheat_op = infer_cheat_op;
+        w.watch = infer_watch;
+        for p in &infer_models {
+            let m = vearl_core::infer::Model::load(p).unwrap_or_else(|e| panic!("--infer-model: {e}"));
+            let id = w.add_model(m);
+            eprintln!("[infer] model {} loaded from {} (declared as a holder once the chain lists it)", vearl_core::pool::hex(&id[..8]), p.display());
+        }
+        vearl_core::net::set_infer_worker(&handle.shared, w);
+    }
     if let Some(d) = models_dir {
         eprintln!("[models] loading the model packs of {} in the background", d.display());
         handle.preload_models(d, true);
@@ -316,6 +337,9 @@ fn main() {
         last_pairs = peers;
         let Some(me) = me else {
             eprintln!("[node] height={} peers={} work={}", height, peers, handle.work());
+            if std::env::var_os("VEARL_HEAP_LOG").is_some() {
+                eprintln!("[heap] {}", vearl_core::heap::report().unwrap_or_default());
+            }
             continue;
         };
         // rate measured over the elapsed window, smoothed (moving average) so as not to jump at each GPU batch
@@ -330,7 +354,7 @@ fn main() {
         last_t = std::time::Instant::now();
         last_sigma = now_sigma;
         let (mined, last_ts, balance, tiles, target, mempool) = {
-            let n = handle.shared.node.lock().unwrap();
+            let n = handle.shared.node.relock();
             let mine: Vec<&vearl_core::types::Block> = n.chain.blocks.iter().filter(|b| b.header.miner == me).collect();
             let tl = n.chain.params.tiles() as f64;
             (mine.len(), mine.last().map(|b| b.header.timestamp), n.chain.state.balance(&me), tl * tl, n.chain.target, n.mempool.len())

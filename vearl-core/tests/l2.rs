@@ -407,7 +407,7 @@ fn a_block_may_carry_only_a_few_level_two_fraud_proofs() {
     let j = setup(mc(7), 8, Some(5));
     let sk = key(13);
     let base = j.c.state.nonce(&pubkey(&sk));
-    let fraud = |n: u64| SignedTx::new(Tx { from: pubkey(&sk), nonce: base + n, fee: 0, kind: TxKind::L2(L2Tx::Fraud { job_id: j.id, chunk: 5, out: j.outs[5].clone(), path: j.tree.proof(5) }) }, &sk);
+    let fraud = |n: u64| SignedTx::new_on(&j.c.state.chain_id, Tx { from: pubkey(&sk), nonce: base + n, fee: 0, kind: TxKind::L2(L2Tx::Fraud { job_id: j.id, chunk: 5, out: j.outs[5].clone(), path: j.tree.proof(5) }) }, &sk);
     let ok: Vec<SignedTx> = (0..MAX_L2_FRAUD_PER_BLOCK as u64).map(fraud).collect();
     assert_eq!(l2_fraud_count(&ok), MAX_L2_FRAUD_PER_BLOCK);
     let too_many: Vec<SignedTx> = (0..MAX_L2_FRAUD_PER_BLOCK as u64 + 1).map(fraud).collect();

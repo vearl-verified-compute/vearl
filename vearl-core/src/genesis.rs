@@ -36,6 +36,46 @@ struct GenesisFile {
     target: String,
     timing: TimingJson,
     retarget: String,
+    /// Models of verified large-model jobs (docs/24): bincode of the program and the weights root, in hex. Absent = none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    models: Vec<ModelJson>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct ModelJson {
+    pub program: String,
+    pub weights_root: String,
+}
+
+pub fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn from_hex(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err("odd hex length".into());
+    }
+    (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).map_err(|_| "invalid hex".to_string())).collect()
+}
+
+pub const MAX_GENESIS_MODELS: usize = 16;
+
+/// The entry of the genesis file for a model: what `vearl-infermodel genesis-entry` prints.
+pub fn model_entry(m: &crate::inferjob::ModelGenesis) -> ModelJson {
+    // deflated ("z:" + hex): the norm gains of a large model are long vectors of small numbers (6.6 MB of hex became ~1 MB); the genesis
+    // hash is computed from the parsed program, so it does not depend on this encoding
+    let raw = bincode::serialize(&m.program).expect("program");
+    ModelJson { program: format!("z:{}", to_hex(&miniz_oxide::deflate::compress_to_vec(&raw, 9))), weights_root: to_hex(&m.weights_root) }
+}
+
+/// Largest program of a genesis model once inflated.
+pub const MAX_PROGRAM_BYTES: usize = 64 << 20;
+
+pub fn program_bytes(s: &str) -> Result<Vec<u8>, String> {
+    match s.strip_prefix("z:") {
+        Some(z) => miniz_oxide::inflate::decompress_to_vec_with_limit(&from_hex(z)?, MAX_PROGRAM_BYTES).map_err(|_| "model program: bad deflate data".to_string()),
+        None => from_hex(s),
+    }
 }
 
 pub const MAX_ALLOC: usize = 10_000;
@@ -71,9 +111,21 @@ pub fn parse_genesis(json: &str) -> Result<(String, GenesisConfig), String> {
         "Ema" => Retarget::Ema,
         "Fixed" => Retarget::Fixed,
         "Asert" => Retarget::Asert,
+        "AsertRelative" => Retarget::AsertRelative,
         o => return Err(format!("unknown retargeting '{o}'")),
     };
-    Ok((f.network, GenesisConfig { params, alloc, ts: f.timestamp, target, timing: Timing { challenge_secs: f.timing.challenge_secs, serve_secs: f.timing.serve_secs }, retarget }))
+    if f.models.len() > MAX_GENESIS_MODELS {
+        return Err("too many models".into());
+    }
+    let mut models = vec![];
+    for m in &f.models {
+        let program: crate::infer::Program = bincode::deserialize(&program_bytes(&m.program)?).map_err(|e| format!("model program: {e}"))?;
+        let root = from_hex(&m.weights_root)?;
+        let weights_root: crate::crypto::Hash = root.try_into().map_err(|_| "a weights root has 32 bytes".to_string())?;
+        program.shapes_for(1).map_err(|e| format!("model program refused: {e}"))?;
+        models.push(crate::inferjob::ModelGenesis { program, weights_root });
+    }
+    Ok((f.network, GenesisConfig { params, alloc, ts: f.timestamp, target, timing: Timing { challenge_secs: f.timing.challenge_secs, serve_secs: f.timing.serve_secs }, retarget, models }))
 }
 
 pub fn genesis_to_json(network: &str, c: &GenesisConfig) -> String {
@@ -85,6 +137,7 @@ pub fn genesis_to_json(network: &str, c: &GenesisConfig) -> String {
         target: c.target.to_string(),
         timing: TimingJson { challenge_secs: c.timing.challenge_secs, serve_secs: c.timing.serve_secs },
         retarget: format!("{:?}", c.retarget),
+        models: c.models.iter().map(model_entry).collect(),
     };
     serde_json::to_string_pretty(&f).unwrap()
 }

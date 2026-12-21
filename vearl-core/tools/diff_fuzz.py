@@ -174,6 +174,8 @@ def gen_kind(st, ts, height):
 
 
 # ---------------- loop: Python decides, we record ----------------
+# the chain id every signature covers = genesis hash of the committed market vectors (this genesis is the same one; a mismatch makes the Rust validator refuse every transaction)
+C.CHAIN_ID = bytes.fromhex(json.load(open(os.environ.get("MARKET_VECTORS", "tests/vectors/market-v1.json")))["genesis"]["chain_id"])
 V0 = {"genesis": G, "jobs_data": jobs_data()}
 st = M.Market(V0)
 attempts = []
@@ -191,7 +193,7 @@ for it in range(COUNT):
         if rng.random() < 0.02:
             nonce += rng.choice([-1, 1, 5])
         t = {"from": who, "nonce": max(nonce, 0), "fee": rng.choice([0, 0, 0, 1000, 10**14]), "kind": kind}
-        t["sig"] = C.priv(seed).sign(M.tx_bytes(t)).hex()
+        t["sig"] = C.priv(seed).sign(C.sign_bytes(M.tx_bytes(t))).hex()
         t["id"] = M.tx_id(t).hex()
         txs.append(t)
     miner = C.pub_hex(rng.randint(1, 4))

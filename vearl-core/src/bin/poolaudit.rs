@@ -52,7 +52,7 @@ fn main() {
     let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     let all = |name: &str| -> Vec<String> { args.iter().enumerate().filter(|(_, a)| *a == name).filter_map(|(i, _)| args.get(i + 1).cloned()).collect() };
     for a in &args {
-        if a.starts_with("--") && !["--bundle", "--genesis", "--pool", "--blocks", "--receipts", "--out", "--now", "--deadline-hours", "--verify-max", "--p-suspect", "--epoch-secs", "--max-lag-hours"].contains(&a.as_str()) {
+        if a.starts_with("--") && !["--bundle", "--genesis", "--pool", "--blocks", "--receipts", "--out", "--now", "--deadline-hours", "--verify-max", "--max-matrix-builds", "--p-suspect", "--epoch-secs", "--max-lag-hours"].contains(&a.as_str()) {
             die(&format!("unknown option: {a}"));
         }
     }
@@ -70,6 +70,9 @@ fn main() {
     }
     if let Some(v) = arg("--verify-max") {
         cfg.verify_max = v.parse().unwrap_or_else(|_| die("--verify-max: integer"));
+    }
+    if let Some(v) = arg("--max-matrix-builds") {
+        cfg.max_matrix_builds = v.parse().unwrap_or_else(|_| die("--max-matrix-builds: integer"));
     }
     let lens = all("--epoch-secs");
     if !lens.is_empty() {

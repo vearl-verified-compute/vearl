@@ -1,6 +1,7 @@
 //! Testnet faucet: hands out a small amount (without value) to an address, with limits per address, per IP and per day.
 //! The faucet key is that of a dedicated wallet, funded by the genesis; it must never be that of a
 //! personal wallet. Behind a reverse proxy, the IP seen is the proxy's: apply a limit there too.
+use crate::relock::Relock;
 use crate::crypto::*;
 use crate::httpmini::{Request, Response};
 use crate::net::{request, Msg};
@@ -73,12 +74,20 @@ impl Faucet {
         let now = Instant::now();
         let day = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() / 86_400;
         // Critical section: checks the limits AND signs/sends under the same lock (sequential nonces, no race).
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.relock();
         if st.day != day {
             st.day = day;
             st.sent_today = 0;
         }
-        if st.sent_today + self.cfg.amount > self.cfg.max_per_day {
+        // forget the entries whose cooldown is over (the maps would otherwise grow with every address ever served)
+        let cd = self.cfg.cooldown;
+        if st.by_addr.len() > 1024 {
+            st.by_addr.retain(|_, t| now.duration_since(*t) < cd);
+        }
+        if st.by_ip.len() > 1024 {
+            st.by_ip.retain(|_, t| now.duration_since(*t) < cd);
+        }
+        if st.sent_today.saturating_add(self.cfg.amount) > self.cfg.max_per_day {
             return Response::error(429, "daily faucet cap reached");
         }
         for (label, last) in [("this address", st.by_addr.get(&to).copied()), ("this IP", st.by_ip.get(&req.peer).copied())] {
@@ -97,7 +106,11 @@ impl Faucet {
         if balance < self.cfg.amount {
             return Response::error(503, "faucet empty");
         }
-        let tx = SignedTx::new(Tx { from, nonce: next_nonce, fee: 0, kind: TxKind::Transfer { to, amount: self.cfg.amount } }, &self.sk);
+        let chain_id = match crate::net::chain_id(&self.cfg.node) {
+            Ok(c) => c,
+            Err(_) => return Response::error(503, "node unreachable"),
+        };
+        let tx = SignedTx::new_on(&chain_id, Tx { from, nonce: next_nonce, fee: 0, kind: TxKind::Transfer { to, amount: self.cfg.amount } }, &self.sk);
         let id = tx.id();
         match request(&self.cfg.node, &Msg::NewTx(tx)) {
             Ok(Msg::Ack { ok: true, .. }) => {}

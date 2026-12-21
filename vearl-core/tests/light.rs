@@ -27,7 +27,7 @@ fn full_chain(g: &GenesisConfig, count: u64) -> Chain {
     for h in 0..count {
         let txs = if h % 3 == 0 {
             nonce += 1;
-            vec![SignedTx::new(Tx { from: pubkey(&key(1)), nonce: nonce - 1, fee: 10, kind: TxKind::Transfer { to: pubkey(&key(9)), amount: (h + 1) * COIN } }, &key(1))]
+            vec![SignedTx::new_on(&c.state.chain_id, Tx { from: pubkey(&key(1)), nonce: nonce - 1, fee: 10, kind: TxKind::Transfer { to: pubkey(&key(9)), amount: (h + 1) * COIN } }, &key(1))]
         } else {
             vec![]
         };

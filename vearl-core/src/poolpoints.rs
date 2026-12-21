@@ -33,6 +33,8 @@ pub const ZERO_HASH: Hash = [0u8; 32];
 /// Tolerance, in seconds, between the header timestamp of a block and the epoch it was found in: the timestamp is that of the job (which can be a few
 /// minutes old) and the chain accepts timestamps slightly ahead of the clock.
 pub const MAX_JOB_AGE: u64 = 600;
+/// A job older than its hour by more than this is a fraud; between MAX_JOB_AGE and this it is held for a person (a pool whose node is stuck).
+pub const MAX_STALE_JOB: u64 = 48 * 3600;
 
 /// The job a share was found for (what is needed to recompute its jackpot).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,13 +372,14 @@ pub struct AuditCfg {
     pub allowed_epoch_secs: Vec<u64>,
     /// a document first seen later than this after its epoch ended is held
     pub max_publish_lag: u64,
-    /// how many times the audit may build the native matrices (each costs about a second at n = 1024)
+    /// how many times the audit may build the native matrices of an epoch of the chain (a few tens of milliseconds each at n = 1024). One hour of a pool
+    /// needs about one build, so 400 (the old value) ran out after 14 days of testnet; 5,000 lasts about half a year. See `audit_budget_epoch`.
     pub max_matrix_builds: usize,
 }
 
 impl AuditCfg {
     pub fn new(pool_key: PubKey, genesis: Hash, params: WorkParams, now: u64) -> Self {
-        AuditCfg { pool_key, genesis, params, now, publish_deadline: 24 * 3600, verify_max: 64, p_suspect: 1e-9, allowed_epoch_secs: vec![EPOCH_SECS], max_publish_lag: 3 * 3600, max_matrix_builds: 400 }
+        AuditCfg { pool_key, genesis, params, now, publish_deadline: 24 * 3600, verify_max: 64, p_suspect: 1e-9, allowed_epoch_secs: vec![EPOCH_SECS], max_publish_lag: 3 * 3600, max_matrix_builds: 5_000 }
     }
 }
 
@@ -486,11 +489,17 @@ pub fn audit_pool(cfg: &AuditCfg, inp: &AuditInput) -> AuditReport {
             add(Some(*e), Severity::Fraud, "document_inconsistent", format!("epoch {e}: jobs or blocks unreadable"));
             continue;
         };
-        // the shares of an epoch were found on jobs of that epoch: a job far outside the window means work done at another time, claimed here
+        // the shares of an epoch were found on jobs of that epoch: a job from the future, much older than the window, or inconsistent, means work claimed
+        // for a time it was not done in
         let (start, end) = (*e * secs, (*e + 1) * secs);
-        if let Some(j) = jobs.iter().find(|j| j.timestamp >= end + MAX_JOB_AGE || j.timestamp + MAX_JOB_AGE < start || j.native_epoch != j.height / EPOCH_LEN) {
+        if let Some(j) = jobs.iter().find(|j| j.timestamp >= end + MAX_JOB_AGE || j.timestamp + MAX_STALE_JOB < start || j.native_epoch != j.height / EPOCH_LEN) {
             add(Some(*e), Severity::Fraud, "job_outside_epoch", format!("epoch {e}: a job (height {}, timestamp {}) cannot belong to the window {start}..{end}", j.height, j.timestamp));
             continue;
+        }
+        // A job somewhat older than the window is what a pool serves while its node is stuck (testnet 1, 19 and 20 November: the disk of the server was
+        // full). The work is real; it is reported for a person to look at, its shares are still checked, and a share counted twice is a fraud
+        if let Some(j) = jobs.iter().find(|j| j.timestamp + MAX_JOB_AGE < start) {
+            add(Some(*e), Severity::Suspect, "stale_jobs", format!("epoch {e}: a job (height {}, timestamp {}) is {} s older than its hour: was the node of the pool stuck?", j.height, j.timestamp, start - j.timestamp));
         }
         good.insert(*e, d);
     }
@@ -604,6 +613,16 @@ pub fn audit_pool(cfg: &AuditCfg, inp: &AuditInput) -> AuditReport {
     // ---- 3. the shares: Merkle commitment, arithmetic, recomputation
     let mut cache = ShareCache::new(cfg.max_matrix_builds);
     let (mut verified, mut unknown_parent, mut over_budget) = (0usize, 0usize, false);
+    let mut budget_epochs: HashSet<u64> = HashSet::new();
+    // jobs that appear in more than one hour (the job at an hour boundary, a stale job): only their shares could be counted twice across hours
+    let job_id = |j: &JobRec| (j.prev, j.tx_root, j.timestamp);
+    let mut job_hours: HashMap<(Hash, Hash, u64), u32> = HashMap::new();
+    for d in good.values() {
+        for id in parse_jobs(d).unwrap().iter().map(job_id).collect::<HashSet<_>>() {
+            *job_hours.entry(id).or_default() += 1;
+        }
+    }
+    let mut counted: HashSet<((Hash, Hash, u64), u64, u16, u16)> = HashSet::new();
     let chain_hash_at = |h: u64| -> Option<&String> { hash_at.get(&h).copied() };
     for (e, d) in &good {
         let Some(samples) = inp.samples.get(e) else {
@@ -631,6 +650,14 @@ pub fn audit_pool(cfg: &AuditCfg, inp: &AuditInput) -> AuditReport {
                     let mut dup: HashSet<(u32, u64, u16, u16)> = HashSet::new();
                     if recs.iter().any(|r| !dup.insert((r.job, r.extra_nonce, r.ti, r.tj))) {
                         add(Some(*e), Severity::Fraud, "duplicate_share", format!("epoch {e}: the same share is counted twice"));
+                        proofs_ok = false;
+                    }
+                    let twice = recs.iter().any(|r| {
+                        let Some(id) = jobs.get(r.job as usize).map(job_id) else { return false };
+                        job_hours.get(&id).copied().unwrap_or(0) > 1 && !counted.insert((id, r.extra_nonce, r.ti, r.tj))
+                    });
+                    if proofs_ok && twice {
+                        add(Some(*e), Severity::Fraud, "duplicate_share", format!("epoch {e}: a share already counted in another hour is counted again"));
                         proofs_ok = false;
                     }
                     if proofs_ok {
@@ -669,9 +696,14 @@ pub fn audit_pool(cfg: &AuditCfg, inp: &AuditInput) -> AuditReport {
             match verify_share(r, job, &cfg.pool_key, &cfg.params, &mut cache) {
                 Ok(()) => verified += 1,
                 Err(m) if m == BUDGET_EXCEEDED => {
+                    // Running out of budget is a limit of the AUDIT, not a finding about the pool: it used to hold every hour of the pool (a single global
+                    // suspicion), so on 2026-11-13 no miner of the three pools was on the leaderboard any more. Only the hours that were not recomputed are held.
                     if !over_budget {
                         over_budget = true;
-                        add(None, Severity::Suspect, "audit_budget", "too many different matrices to rebuild: the audit stopped recomputing shares; run it again on fewer epochs".to_string());
+                        add(None, Severity::Info, "audit_budget", "too many different matrices to rebuild: the audit stopped recomputing shares; the hours after this point are held, the others are not affected (raise --max-matrix-builds)".to_string());
+                    }
+                    if budget_epochs.insert(*e) {
+                        add(Some(*e), Severity::Suspect, "audit_budget_epoch", format!("epoch {e}: its shares were not recomputed, the audit ran out of its budget of matrix builds"));
                     }
                 }
                 Err(m) => add(Some(*e), Severity::Fraud, "share_invalid", format!("epoch {e}: {m}")),

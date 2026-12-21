@@ -46,7 +46,7 @@ fn get_json(addr: &str, path: &str) -> (u16, Value) {
 }
 
 fn cfg_with(alloc: Vec<(PubKey, u64)>) -> GenesisConfig {
-    GenesisConfig { params: WorkParams::TESTNET, alloc, ts: 1_700_000_000, target: u64::MAX / 256, timing: Timing::default(), retarget: Retarget::Fixed }
+    GenesisConfig { params: WorkParams::TESTNET, alloc, ts: 1_700_000_000, target: u64::MAX / 256, timing: Timing::default(), retarget: Retarget::Fixed, models: vec![] }
 }
 
 use vearl_core::work::WorkParams;
@@ -91,7 +91,7 @@ fn wallet_to_genesis_to_node_to_api_end_to_end() {
 
     // 4. the wallet sends 12.5 VRL to another address through POST /api/tx
     let other = pubkey(&derive_account(&new_mnemonic(), 0));
-    let tx = SignedTx::new(Tx { from: me, nonce: 0, fee: COIN / 100, kind: TxKind::Transfer { to: other, amount: parse_amount("12.5").unwrap() } }, &sk);
+    let tx = SignedTx::new_on(&node.shared.genesis_hash, Tx { from: me, nonce: 0, fee: COIN / 100, kind: TxKind::Transfer { to: other, amount: parse_amount("12.5").unwrap() } }, &sk);
     let body = serde_json::json!({ "hex": bincode::serialize(&tx).unwrap().iter().map(|b| format!("{b:02x}")).collect::<String>() }).to_string();
     let (st, _, resp) = http(&api, "POST", "/api/tx", body.as_bytes());
     let r: Value = serde_json::from_slice(&resp).unwrap();
@@ -307,7 +307,7 @@ fn head_history_and_long_poll_on_the_api() {
     assert!(body.is_empty() && head.contains("content-length:") && head.contains("application/json"));
 
     // history: a transfer appears at the sender (direction "out") and at the recipient (direction "in")
-    let tx = SignedTx::new(Tx { from: pubkey(&sk_a), nonce: 0, fee: 0, kind: TxKind::Transfer { to: parse_address(&addr_b).unwrap(), amount: 3 * COIN } }, &sk_a);
+    let tx = SignedTx::new_on(&node.shared.genesis_hash, Tx { from: pubkey(&sk_a), nonce: 0, fee: 0, kind: TxKind::Transfer { to: parse_address(&addr_b).unwrap(), amount: 3 * COIN } }, &sk_a);
     request(&node.addr, &Msg::NewTx(tx.clone())).unwrap();
     wait("history", 30, || {
         let (_, v) = get_json(&api, &format!("/api/address/{addr_b}/txs"));

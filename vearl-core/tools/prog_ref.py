@@ -426,7 +426,7 @@ class ProgChain:
     # ---------------- transactions ----------------
     def apply_tx(self, t, height, ts, miner):
         try:
-            Ed25519PublicKey.from_public_bytes(bytes.fromhex(t["from"])).verify(bytes.fromhex(t["sig"]), tx_bytes(t))
+            Ed25519PublicKey.from_public_bytes(bytes.fromhex(t["from"])).verify(bytes.fromhex(t["sig"]), C.sign_bytes(tx_bytes(t)))
         except (InvalidSignature, ValueError):
             raise Invalid("signature")
         if self.nonce.get(t["from"], 0) != t["nonce"]:
@@ -877,7 +877,7 @@ def header_bytes(hd):
 def _signed(st, seed, kind):
     who = C.pub_hex(seed)
     t = {"from": who, "nonce": st.nonce.get(who, 0), "fee": 0, "kind": kind}
-    t["sig"] = C.priv(seed).sign(tx_bytes(t)).hex()
+    t["sig"] = C.priv(seed).sign(C.sign_bytes(tx_bytes(t))).hex()
     t["id"] = tx_id(t).hex()
     return t
 
@@ -1041,6 +1041,7 @@ def build_extension(V, path):
 
 def main(path):
     V = json.load(open(path))
+    C.CHAIN_ID = bytes.fromhex(V["genesis"]["chain_id"])   # the chain id (genesis hash) every transaction signature covers
     bad = 0
 
     def chk(name, got, want):
@@ -1061,7 +1062,8 @@ def main(path):
             kinds[name] = kinds.get(name, 0) + 1
         m.apply(b)
         assert S.H("vearl/header/v1", header_bytes(b["header"])).hex() == b["hash"], "header hash"
-        snaps.append(copy.deepcopy(m))
+        # the committed test data and the native work matrices never change once written: the snapshots share them (a full copy per block needs tens of GB)
+        snaps.append(copy.deepcopy(m, {id(m.data): m.data, id(m.native): m.native}))
     chk("%d valid blocks; transactions: %s" % (len(V["blocks"]), dict(sorted(kinds.items()))), len(m.headers), V["final"]["height"])
     F = V["final"]
     chk("emission", m.minted, F["minted"])
@@ -1085,7 +1087,7 @@ def main(path):
     def signed(st, seed, kind):
         who = C.pub_hex(seed)
         t = {"from": who, "nonce": st.nonce.get(who, 0), "fee": 0, "kind": kind}
-        t["sig"] = C.priv(seed).sign(tx_bytes(t)).hex()
+        t["sig"] = C.priv(seed).sign(C.sign_bytes(tx_bytes(t))).hex()
         t["id"] = tx_id(t).hex()
         return t
 

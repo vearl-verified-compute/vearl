@@ -5,6 +5,13 @@
 # or a hand-made /etc/vearl/rewards-registered.json from tools/verify_registration.py) and /etc/vearl/rewards-excluded.txt.
 set -euo pipefail
 START=${VEARL_TESTNET_START:-2026-10-23T16:00:00Z}
+# A testnet has an end: set VEARL_TESTNET_END (ISO UTC, last second counted) so that nothing mined or worked after it enters the score. When it is past, this job
+# publishes nothing any more: the final leaderboard is a fixed file (testnet 1 kept being recomputed after its end on 2026-11-20 and mixed in later blocks).
+END=${VEARL_TESTNET_END:-}
+if [ -n "$END" ] && [ "$(date -u +%s)" -gt "$(date -u -d "$END" +%s)" ]; then
+  echo "the testnet ended on $END: the leaderboard is final and is not recomputed" >&2
+  exit 0
+fi
 NODE=127.0.0.1:8545
 OUT=/var/www/vearl-rewards
 TMP=$(mktemp -d)

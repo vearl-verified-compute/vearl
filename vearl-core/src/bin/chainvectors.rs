@@ -33,7 +33,7 @@ fn verify(path: &str) {
     let gp = |k: &str| g["params"][k].as_u64().unwrap() as usize;
     let p = WorkParams { n: gp("n"), tile: gp("tile"), rank: gp("rank"), fold_k: gp("fold_k") };
     let alloc: Vec<(PubKey, u64)> = g["alloc"].as_array().unwrap().iter().map(|a| (unhex::<32>(a["key"].as_str().unwrap()), a["amount"].as_u64().unwrap())).collect();
-    let cfg = GenesisConfig { params: p, alloc, ts: g["timestamp"].as_u64().unwrap(), target: g["target"].as_u64().unwrap(), timing: Timing::default(), retarget: Retarget::Lwma };
+    let cfg = GenesisConfig { params: p, alloc, ts: g["timestamp"].as_u64().unwrap(), target: g["target"].as_u64().unwrap(), timing: Timing::default(), retarget: Retarget::Lwma, models: vec![] };
     let mut chain = Chain::from_config(&cfg);
     let blocks = v["blocks"].as_array().unwrap();
     for (k, b) in blocks.iter().enumerate() {
@@ -97,7 +97,7 @@ fn main() {
         return asert_diff();
     }
     let alloc: Vec<(PubKey, u64)> = (1u8..=3).map(|s| (pubkey(&key(s)), 1000 * COIN * s as u64)).collect();
-    let cfg = GenesisConfig { params: WorkParams::TESTNET, alloc: alloc.clone(), ts: 1_700_000_000, target: u64::MAX / 16, timing: Timing::default(), retarget: Retarget::Lwma };
+    let cfg = GenesisConfig { params: WorkParams::TESTNET, alloc: alloc.clone(), ts: 1_700_000_000, target: u64::MAX / 16, timing: Timing::default(), retarget: Retarget::Lwma, models: vec![] };
     let mut chain = Chain::from_config(&cfg);
     let mut nonces = [0u64; 4];
     let mut blocks = vec![];
@@ -120,7 +120,7 @@ fn main() {
             let fee = (h % 5) * 1000;
             let tx = Tx { from: pubkey(&key(from_seed)), nonce: nonces[from_seed as usize], fee, kind: TxKind::Transfer { to, amount } };
             nonces[from_seed as usize] += 1;
-            txs.push(SignedTx::new(tx, &key(from_seed)));
+            txs.push(SignedTx::new_on(&chain.state.chain_id, tx, &key(from_seed)));
         }
         let out = chain.mine(&miner, WorkClass::Native, None, txs, ts).expect("mine");
         let b = out.block.clone();
@@ -144,6 +144,7 @@ fn main() {
         "accounts": accounts.iter().map(|p| json!({"key": hx(p), "balance": chain.state.balance(p), "nonce": chain.state.nonce(p)})).collect::<Vec<_>>(),
     });
     let genesis = json!({
+        "chain_id": hx(&chain.state.chain_id),
         "params": {"n": cfg.params.n, "tile": cfg.params.tile, "rank": cfg.params.rank, "fold_k": cfg.params.fold_k},
         "alloc": alloc.iter().map(|(p, a)| json!({"key": hx(p), "amount": a})).collect::<Vec<_>>(),
         "timestamp": cfg.ts, "target": cfg.target, "retarget": "Lwma",

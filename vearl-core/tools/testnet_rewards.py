@@ -243,6 +243,11 @@ def main():
     if a.pools and pool_points is None:
         raise SystemExit("--pools needs pool_points.py next to this script")
     pools = pool_points.load_pools(a.pools) if a.pools else None
+    if pools and a.end:
+        # --end closes the pool ledgers too: an hour that ends after it must not count (work done after the end would give active days and take a share of
+        # the points of the last day)
+        for pool in pools.values():
+            pool["docs"] = {e: d for e, d in pool["docs"].items() if d["end"] <= end_ts + 1}
     fee_status = None
     if a.fee_compliance:
         with open(a.fee_compliance, encoding="utf-8") as f:

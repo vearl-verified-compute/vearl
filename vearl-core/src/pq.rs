@@ -3,7 +3,7 @@
 //! No home-made primitive: the standard building block is composed. What is chosen here:
 //! - the public key (32 bytes) serves as the ADDRESS, like the Ed25519 key: an account is therefore post-quantum or classical depending on the key;
 //! - the signature is 7,856 bytes (`PQ_SIG_LEN`); it is its LENGTH that distinguishes the scheme (64 = Ed25519): `verify_sig` dispatches;
-//! - domain separation: the signed message is `bincode(tx)` with the FIPS 205 CONTEXT `vearl/tx/pq/v1`, so a transaction signature
+//! - domain separation: the signed message is `domain || genesis_hash || bincode(tx)` (see types::tx_message) with the FIPS 205 CONTEXT `vearl/tx/pq/v1`, so a transaction signature
 //!   cannot be replayed in another context;
 //! - "hedged" signature (system randomness) at signing; verification does not depend on the randomness;
 //! - key derived from a 32-byte seed (blake3 in XOF mode -> the three FIPS 205 seeds SK.seed, SK.prf, PK.seed): deterministic

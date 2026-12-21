@@ -1,6 +1,7 @@
 //! VEARL pool client (`vpool/2`, docs/16-pool-protocol.md): connects, receives the jobs, looks for shares with the CPU or the GPU
 //! and submits them. The client only knows the pool's PUBLIC key and its own payout address: no private key here.
 //! Automatic reconnection (1 s wait doubled up to 30 s).
+use crate::relock::Relock;
 use crate::crypto::*;
 use crate::pool::{hex, parse_u64hex, read_line_limited, u64hex, unhex32, E_BANNED, PROTO2};
 use crate::poolpoints::verify_receipt_sig;
@@ -112,7 +113,7 @@ struct Live {
 
 impl Live {
     fn current(&self) -> Option<(u64, Arc<JobSpec>)> {
-        let j = self.job.lock().unwrap();
+        let j = self.job.relock();
         j.clone().map(|j| (self.gen.load(Ordering::SeqCst), j))
     }
 }
@@ -171,7 +172,7 @@ fn gpu_worker(live: Arc<Live>, stats: Arc<MinerStats>, stop: Arc<AtomicBool>, tx
             match crate::gpu::GpuJob::new_on(dev, &a, &b, &job.params) {
                 Some(g) => cache = Some((job.epoch, job.params, g)),
                 None => {
-                    *stats.last_error.lock().unwrap() = "gpu init failed".into();
+                    *stats.last_error.relock() = "gpu init failed".into();
                     eprintln!("[poolminer] GPU #{dev}: initialisation failed");
                     thread::sleep(Duration::from_secs(2));
                     continue;
@@ -342,7 +343,7 @@ fn session(cfg: &MinerConfig, stats: &Arc<MinerStats>, stop: &Arc<AtomicBool>) -
                     if cfg.log {
                         eprintln!("[poolminer] job {} (block {}{}) share target {}", j.id, j.height, if j.clean { ", new" } else { "" }, u64hex(j.share_target));
                     }
-                    *live.job.lock().unwrap() = Some(Arc::new(j));
+                    *live.job.relock() = Some(Arc::new(j));
                     live.gen.fetch_add(1, Ordering::SeqCst);
                     hint_at.get_or_insert((Instant::now(), stats.sigmas.load(Ordering::Relaxed)));
                 }
@@ -351,11 +352,11 @@ fn session(cfg: &MinerConfig, stats: &Arc<MinerStats>, stop: &Arc<AtomicBool>) -
             Some("receipt") => {
                 // the pool's signed promise of our cumulative weight in the epoch: checked against the pool key that is in every job, kept
                 let r = &v["params"];
-                let pool_key = live.job.lock().unwrap().as_ref().map(|j| j.miner);
+                let pool_key = live.job.relock().as_ref().map(|j| j.miner);
                 let ok = pool_key.map_or(false, |k| verify_receipt_sig(r, &k).is_ok()) && r["address"].as_str() == Some(cfg.address.as_str());
                 if ok {
                     stats.receipts.fetch_add(1, Ordering::Relaxed);
-                    *stats.last_receipt.lock().unwrap() = Some(r.clone());
+                    *stats.last_receipt.relock() = Some(r.clone());
                     if let Some(path) = &cfg.receipts {
                         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                             let _ = writeln!(f, "{r}");
@@ -388,7 +389,7 @@ fn session(cfg: &MinerConfig, stats: &Arc<MinerStats>, stop: &Arc<AtomicBool>) -
                 } else if let Some(r) = v.get("result") {
                     if id == STATS_ID {
                         if let Some(p) = r["points"].as_f64() {
-                            *stats.points.lock().unwrap() = Some(p);
+                            *stats.points.relock() = Some(p);
                         }
                     } else if id == 1 {
                         stats.connected.store(true, Ordering::SeqCst);
@@ -424,7 +425,7 @@ pub fn run(cfg: MinerConfig, stats: Arc<MinerStats>, stop: Arc<AtomicBool>) {
         match session(&cfg, &stats, &stop) {
             Ok(()) => {}
             Err(e) => {
-                *stats.last_error.lock().unwrap() = e.clone();
+                *stats.last_error.relock() = e.clone();
                 if cfg.log {
                     eprintln!("[poolminer] {e} ; new attempt in {backoff} s");
                 }

@@ -56,8 +56,9 @@ struct Gen {
 
 impl Gen {
     fn tx(&mut self, who: u8, kind: TxKind) -> SignedTx {
+        let cid = self.chain.state.chain_id;
         let n = self.nonces.entry(who).or_insert(0);
-        let t = SignedTx::new(Tx { from: pubkey(&key(who)), nonce: *n, fee: 0, kind }, &key(who));
+        let t = SignedTx::new_on(&cid, Tx { from: pubkey(&key(who)), nonce: *n, fee: 0, kind }, &key(who));
         *n += 1;
         t
     }
@@ -152,7 +153,7 @@ fn verify(path: &str) {
     let p = WorkParams { n: gp("n"), tile: gp("tile"), rank: gp("rank"), fold_k: gp("fold_k") };
     let alloc: Vec<(PubKey, u64)> = g["alloc"].as_array().unwrap().iter().map(|a| (unhex32(a["key"].as_str().unwrap()), a["amount"].as_u64().unwrap())).collect();
     let timing = Timing { challenge_secs: g["timing"]["challenge_secs"].as_u64().unwrap(), serve_secs: g["timing"]["serve_secs"].as_u64().unwrap() };
-    let cfg = GenesisConfig { params: p, alloc, ts: g["timestamp"].as_u64().unwrap(), target: g["target"].as_u64().unwrap(), timing, retarget: Retarget::Fixed };
+    let cfg = GenesisConfig { params: p, alloc, ts: g["timestamp"].as_u64().unwrap(), target: g["target"].as_u64().unwrap(), timing, retarget: Retarget::Fixed, models: vec![] };
     let mut chain = Chain::from_config(&cfg);
     let mut data: Vec<CommittedMatrices> = vec![];
     for d in v["jobs_data"].as_array().unwrap() {
@@ -223,7 +224,7 @@ fn diff(path: &str) {
     let p = WorkParams { n: gp("n"), tile: gp("tile"), rank: gp("rank"), fold_k: gp("fold_k") };
     let alloc: Vec<(PubKey, u64)> = g["alloc"].as_array().unwrap().iter().map(|a| (unhex32(a["key"].as_str().unwrap()), a["amount"].as_u64().unwrap())).collect();
     let timing = Timing { challenge_secs: g["timing"]["challenge_secs"].as_u64().unwrap(), serve_secs: g["timing"]["serve_secs"].as_u64().unwrap() };
-    let cfg = GenesisConfig { params: p, alloc, ts: g["timestamp"].as_u64().unwrap(), target: g["target"].as_u64().unwrap(), timing, retarget: Retarget::Fixed };
+    let cfg = GenesisConfig { params: p, alloc, ts: g["timestamp"].as_u64().unwrap(), target: g["target"].as_u64().unwrap(), timing, retarget: Retarget::Fixed, models: vec![] };
     let mut chain = Chain::from_config(&cfg);
     let (mut agree, mut mismatches) = (0usize, vec![]);
     let attempts = v["attempts"].as_array().unwrap();
@@ -328,7 +329,7 @@ fn main() {
     let (client, w1, w2) = (1u8, 2u8, 3u8);
     let alloc: Vec<(PubKey, u64)> = (1u8..=4).map(|s| (pubkey(&key(s)), 10_000 * COIN)).collect();
     let timing = Timing { challenge_secs: 60, serve_secs: 30 };
-    let cfg = GenesisConfig { params: p, alloc: alloc.clone(), ts: 1_700_000_000, target: u64::MAX / 16, timing, retarget: Retarget::Fixed };
+    let cfg = GenesisConfig { params: p, alloc: alloc.clone(), ts: 1_700_000_000, target: u64::MAX / 16, timing, retarget: Retarget::Fixed, models: vec![] };
     let mut g = Gen { chain: Chain::from_config(&cfg), ts: cfg.ts, blocks: vec![], nonces: Default::default() };
     let mut data = vec![];
     for _ in 0..3 {
@@ -445,6 +446,7 @@ fn main() {
     });
     assert!(g.chain.check_supply_invariant());
     let genesis = json!({
+        "chain_id": hx(&g.chain.state.chain_id),
         "params": {"n": p.n, "tile": p.tile, "rank": p.rank, "fold_k": p.fold_k},
         "alloc": alloc.iter().map(|(k, a)| json!({"key": hx(k), "amount": a})).collect::<Vec<_>>(),
         "timestamp": cfg.ts, "target": cfg.target, "retarget": "Fixed",

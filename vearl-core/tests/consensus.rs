@@ -368,3 +368,37 @@ fn old_state_snapshots_are_thinned_and_every_height_can_still_be_rewound_to() {
         assert_eq!((chain.tip_hash(), chain.target), (tip, target), "after rewinding to {h}");
     }
 }
+
+#[test]
+fn a_stopped_network_does_not_collapse_the_difficulty_with_the_relative_rule() {
+    let start = 1_000_000_000u64;
+    // one day without any block: the next block is at most 25 % easier, not at the minimum difficulty
+    let after = asert_relative_target(start, 86_400);
+    assert!(after > start && after < start + start / 3, "{after}");
+    assert_eq!(asert_relative_target(start, BLOCK_TIME), start, "on schedule: unchanged");
+    assert!(asert_relative_target(start, 1) < start, "faster than the schedule: harder");
+    // the computing power drops to a hundredth: the target follows (about a hundred times easier) and blocks come back near BLOCK_TIME
+    let (mut target, mut total) = (start, 0u64);
+    for _ in 0..400 {
+        // solve time with a hundredth of the power: 100 times longer at the starting target, proportionally shorter as the target gets easier
+        let solve = ((BLOCK_TIME as u128 * 100 * start as u128) / target as u128).max(1) as u64;
+        total += solve;
+        target = asert_relative_target(target, solve);
+    }
+    assert!(target > 80 * start && target < 125 * start, "followed the loss of power: {}", target / start);
+    assert!(total < 3 * 3600 + 400 * BLOCK_TIME, "in a few hours: {total} s");
+    // a chain that uses the rule runs, rewinds and is accepted by a second node
+    let alloc: Vec<(PubKey, u64)> = vec![(pubkey(&key(1)), 1_000 * COIN)];
+    let make = || {
+        let mut c = Chain::genesis(P, &alloc, 1_000, u64::MAX / 64);
+        c.retarget = Retarget::AsertRelative;
+        c
+    };
+    let mut a = make();
+    let blocks: Vec<Block> = (0..20).map(|_| mine_one(&mut a, &key(1), vec![])).collect();
+    let mut b = make();
+    for blk in &blocks {
+        b.validate_and_apply(blk.clone()).unwrap();
+    }
+    assert_eq!((a.tip_hash(), a.target), (b.tip_hash(), b.target));
+}

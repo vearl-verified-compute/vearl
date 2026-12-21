@@ -2,6 +2,7 @@
 //!
 //! vearl-poolminer --pool HOST:PORT --address vrl1... [--worker NAME] [--threads N] [--gpu] [--rate-hint SIGMA_PER_S] [--receipts FILE]
 //! The address is the one that will receive the payouts: no private key is needed here.
+use vearl_core::relock::Relock;
 use vearl_core::poolminer::{run, MinerConfig, MinerStats};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -76,7 +77,7 @@ fn main() {
             stats.rejected.load(Ordering::Relaxed),
             stats.blocks.load(Ordering::Relaxed),
             stats.receipts.load(Ordering::Relaxed),
-            stats.points.lock().unwrap().map_or_else(|| "-".to_string(), |p| format!("{p:.2}")),
+            stats.points.relock().map_or_else(|| "-".to_string(), |p| format!("{p:.2}")),
             if stats.connected.load(Ordering::SeqCst) { "connected" } else { "disconnected" }
         );
         last = Instant::now();

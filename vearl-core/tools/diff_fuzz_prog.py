@@ -28,6 +28,7 @@ rng = random.Random(SEED)
 
 V = json.load(open(VEC))
 G = V["genesis"]
+C.CHAIN_ID = bytes.fromhex(G["chain_id"])
 
 
 # ---------------- pool of programs (known data, including falsified variants) ----------------
@@ -338,7 +339,7 @@ for it in range(COUNT):
         if rng.random() < 0.02:
             nonce += rng.choice([-1, 1])
         t = {"from": who, "nonce": max(nonce, 0), "fee": rng.choice([0, 0, 0, 1000, 10**14]), "kind": kind}
-        t["sig"] = C.priv(seed).sign(P.tx_bytes(t)).hex()
+        t["sig"] = C.priv(seed).sign(C.sign_bytes(P.tx_bytes(t))).hex()
         t["id"] = P.tx_id(t).hex()
         txs.append(t)
         names.append(name)

@@ -11,6 +11,7 @@
 //!    public API of the Quantus pool: the fee worker `vrl-fee-<id>` must show about `fee_pct` % of the Quantus work of `vrl-<id>`.
 //!  * this is DETECTION and deterrence, not a lock: the source is open, anybody can build a fork without the fee or mine Quantus
 //!    with the official miner directly. What the project controls are its own services (faucet, free compute gateway, pool, listings).
+use crate::relock::Relock;
 use crate::crypto::*;
 use crate::net::{Conn, Msg};
 use ed25519_dalek::SigningKey;
@@ -134,7 +135,7 @@ pub fn token_address(cmd: &[String]) -> Option<String> {
 }
 
 pub fn set_fee_dest(cmd: &[String]) {
-    *FEE_DEST.lock().unwrap() = token_address(cmd).map(|a| address_digest(&a)).unwrap_or_default();
+    *FEE_DEST.relock() = token_address(cmd).map(|a| address_digest(&a)).unwrap_or_default();
 }
 
 /// The command line of the fee miner must mine to the development address hidden in this executable, and nowhere else.
@@ -206,7 +207,7 @@ impl FeeBeacon {
             quantus_hash,
             quantus_ms: crate::dual::DUAL_MS[1].load(Ordering::Relaxed),
             fee_ms: crate::dual::DUAL_MS[2].load(Ordering::Relaxed),
-            fee_dest: FEE_DEST.lock().unwrap().clone(),
+            fee_dest: FEE_DEST.relock().clone(),
             ts: now,
             sig: vec![],
         };
@@ -261,7 +262,7 @@ pub fn record_beacon(b: &FeeBeacon, now: u64) -> Result<(), String> {
         return Err("this node does not collect fee beacons".into());
     }
     b.verify(now)?;
-    let mut r = registry().lock().unwrap();
+    let mut r = registry().relock();
     if let Some(old) = r.get(&b.account) {
         if old.ts >= b.ts {
             return Ok(()); // replay or older
@@ -277,7 +278,7 @@ pub fn record_beacon(b: &FeeBeacon, now: u64) -> Result<(), String> {
 }
 
 pub fn beacons_json(now: u64) -> serde_json::Value {
-    let r = registry().lock().unwrap();
+    let r = registry().relock();
     let mut v: Vec<&FeeBeacon> = r.values().collect();
     v.sort_by_key(|b| std::cmp::Reverse(b.ts));
     serde_json::json!({
@@ -291,11 +292,11 @@ pub fn beacons_json(now: u64) -> serde_json::Value {
 }
 
 pub fn registry_len() -> usize {
-    registry().lock().unwrap().len()
+    registry().relock().len()
 }
 
 pub fn clear_registry() {
-    registry().lock().unwrap().clear();
+    registry().relock().clear();
 }
 
 /// Miner side: sends the beacon to one seed (`host:port@noise_public_key_hex`). The seed's Noise key is checked when pinned.
@@ -387,9 +388,9 @@ mod tests {
         assert!(!fee_cmd_ok(&["qm".to_string()]), "no token at all");
         assert_eq!(address_digest(Q).len(), 64);
         set_fee_dest(&cmd(Q));
-        assert_eq!(*FEE_DEST.lock().unwrap(), address_digest(Q));
+        assert_eq!(*FEE_DEST.relock(), address_digest(Q));
         set_fee_dest(&[]);
-        assert_eq!(*FEE_DEST.lock().unwrap(), "");
+        assert_eq!(*FEE_DEST.relock(), "");
     }
 
     #[test]
