@@ -129,12 +129,12 @@ pub fn start(ui: &mut Ui, a: &mut App) {
                             let rect = Rect::from_min_size(pos2(top.x + i as f32 * (tw + 12.0), y), vec2(tw, 58.0));
                             let resp = ui.interact(rect, Id::new(("wallet-tile", row, i)), Sense::click());
                             let h = anim::fade(&ctx, resp.id.with("h"), resp.hovered(), 0.18);
-                            ui.painter().rect(rect, 0.0, t::alpha(t::MINT, (14.0 * h) as u8), Stroke::new(1.0, anim::mix(t::LINE2, t::MINT, h)), StrokeKind::Inside);
-                            ui.painter().circle_filled(pos2(rect.left() + 18.0, rect.center().y), 3.0, anim::mix(t::DIM, t::MINT, 0.5 + 0.5 * h));
+                            ui.painter().rect(rect, t::cr(20.0), anim::mix(t::PANEL, t::PANEL2, h), Stroke::new(1.0, anim::mix(t::LINE, t::alpha(t::INK, 70), h)), StrokeKind::Inside);
+                            ui.painter().circle_filled(pos2(rect.left() + 22.0, rect.center().y), 3.5, anim::mix(t::DIM, t::MINT, 0.5 + 0.5 * h));
                             let name: String = if w.name.chars().count() > 20 { w.name.chars().take(19).collect::<String>() + "…" } else { w.name.clone() };
-                            ui.painter().text(rect.left_top() + vec2(32.0 + 3.0 * h, 11.0), Align2::LEFT_TOP, name, t::sans_semibold(15.0), t::INK);
-                            ui.painter().text(rect.left_top() + vec2(32.0 + 3.0 * h, 33.0), Align2::LEFT_TOP, short_addr(&w.address), t::mono(11.5), t::MUTE);
-                            t::draw_arrow(ui.painter(), pos2(rect.right() - 18.0 + 4.0 * h, rect.center().y), anim::mix(t::MUTE, t::MINT, h));
+                            ui.painter().text(rect.left_top() + vec2(38.0 + 3.0 * h, 11.0), Align2::LEFT_TOP, name, t::sans_semibold(15.0), t::INK);
+                            ui.painter().text(rect.left_top() + vec2(38.0 + 3.0 * h, 33.0), Align2::LEFT_TOP, short_addr(&w.address), t::mono(11.5), t::MUTE);
+                            t::draw_chevron(ui.painter(), pos2(rect.right() - 22.0 + 4.0 * h, rect.center().y), anim::mix(t::MUTE, t::INK, h));
                             if resp.hovered() {
                                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
@@ -203,7 +203,7 @@ const RESTORE_STEPS: [&str; 3] = ["Recovery words", "Securing", "Ready"];
 fn rail(ui: &mut Ui, rect: Rect, logo: &egui::TextureHandle, steps: &[&str], cur: usize, demo: bool) {
     let ctx = ui.ctx().clone();
     let real = anim::time(&ctx);
-    ui.painter().rect_filled(rect, 0.0, t::BG2);
+    ui.painter().rect_filled(rect, 0.0, t::BG);
     ui.painter().line_segment([rect.right_top(), rect.right_bottom()], Stroke::new(1.0, t::LINE));
     ui.scope_builder(UiBuilder::new().max_rect(Rect::from_min_size(rect.min + vec2(30.0, 30.0), vec2(rect.width() - 50.0, 40.0))), |ui| {
         ui.horizontal(|ui| {
@@ -242,7 +242,7 @@ fn rail(ui: &mut Ui, rect: Rect, logo: &egui::TextureHandle, steps: &[&str], cur
             }
         }
         let col = anim::mix(anim::mix(t::DIM, t::INK, now_on), t::MUTE, done * (1.0 - now_on));
-        p.text(pos2(cx + 30.0, cy - 11.0), Align2::LEFT_TOP, format!("STEP 0{}", i + 1), t::mono(9.5), anim::mix(t::DIM, t::MINT, now_on));
+        p.text(pos2(cx + 30.0, cy - 11.0), Align2::LEFT_TOP, format!("STEP 0{}", i + 1), t::mono(10.0), anim::mix(t::DIM, t::MINT, now_on));
         p.text(pos2(cx + 30.0, cy + 2.0), Align2::LEFT_TOP, *name, t::sans_semibold(15.0), col);
     }
     p.text(pos2(rect.left() + 30.0, rect.bottom() - 70.0), Align2::LEFT_TOP, "Nothing leaves this computer.", t::sans(12.5), t::MUTE);
@@ -455,7 +455,7 @@ pub fn word_cards(ui: &mut Ui, words: &[String], reveal_t0: Option<f64>, mark: O
             None => (-1.0, 0.0),
         };
         let hot = mark == Some(i);
-        ui.painter().rect(r, 0.0, t::PANEL, Stroke::new(1.0, anim::mix(if hot { t::MINT } else { t::LINE2 }, t::MINT, flash)), StrokeKind::Inside);
+        ui.painter().rect(r, t::cr(16.0), t::PANEL, Stroke::new(1.0, anim::mix(if hot { t::MINT } else { t::LINE }, t::MINT, flash)), StrokeKind::Inside);
         ui.painter().text(r.left_top() + vec2(12.0, 6.0), Align2::LEFT_TOP, format!("{:02}", i + 1), t::mono(9.5), if hot { t::MINT } else { t::DIM });
         let text = if shown < 0.0 { "••••••".to_string() } else { anim::scramble(words.get(i).map_or("", |s| s.as_str()), shown, i as u64 + 1, real) };
         ui.painter().text(r.left_bottom() + vec2(12.0, -7.0), Align2::LEFT_BOTTOM, text, t::mono_medium(16.0), if shown < 0.0 { t::DIM } else if hot { t::MINT } else { t::INK });
@@ -499,8 +499,8 @@ fn step_words(ui: &mut Ui, c: &mut Create, cmds: &mut Vec<Cmd>, t0: f64, real: f
                 ui.label(RichText::new(format!("They hide again in {} s.", left.ceil() as u32)).font(t::sans(13.0)).color(t::MUTE));
             });
             let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
-            ui.painter().rect_filled(bar, 0.0, t::LINE);
-            ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (left / WORDS_VISIBLE_SECS) as f32, 2.0)), 0.0, t::MINT);
+            ui.painter().rect_filled(bar, t::cr(1.0), t::LINE2);
+            ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * (left / WORDS_VISIBLE_SECS) as f32, 2.0)), t::cr(1.0), t::MINT);
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
@@ -543,7 +543,7 @@ fn step_verify(ui: &mut Ui, c: &mut Create, cmds: &mut Vec<Cmd>, t0: f64) {
             }
             let ok = anim::fade(&ctx, Id::new(("verify-ok", k)), right, 0.35);
             if ok > 0.0 {
-                ui.painter().rect_stroke(r.rect, 0.0, Stroke::new(1.0, t::alpha(t::OK, (255.0 * ok) as u8)), StrokeKind::Inside);
+                ui.painter().rect_stroke(r.rect, t::cr(t::R_FIELD), Stroke::new(1.0, t::alpha(t::OK, (255.0 * ok) as u8)), StrokeKind::Inside);
                 fx::check(ui.painter(), pos2(r.rect.right() - 24.0, r.rect.center().y), 14.0, ok, t::OK, 2.4);
             }
         });
@@ -789,9 +789,9 @@ pub fn restore(ui: &mut Ui, a: &mut App) {
                     ui.label(RichText::new(txt).font(t::sans(13.0)).color(col));
                     // the progress towards 24
                     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 2.0), Sense::hover());
-                    ui.painter().rect_filled(bar, 0.0, t::LINE);
+                    ui.painter().rect_filled(bar, t::cr(1.0), t::LINE2);
                     let k = ctx.animate_value_with_time(Id::new("restore-words"), (n as f32 / 24.0).min(1.0), 0.25);
-                    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * k, 2.0)), 0.0, if unknown.is_empty() { t::MINT } else { t::BAD });
+                    ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * k, 2.0)), t::cr(1.0), if unknown.is_empty() { t::MINT } else { t::BAD });
                 }
                 ui.add_space(8.0);
                 reveal(ui, t0, 0.28, |ui| {

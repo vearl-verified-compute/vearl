@@ -79,7 +79,7 @@ impl eframe::App for Shell {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.027, 0.031, 0.043, 1.0]
+        [0.0, 0.0, 0.0, 1.0]
     }
 }
 

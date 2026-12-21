@@ -11,7 +11,7 @@ use vearl_core::wallet::*;
 
 pub const SYMBOL: &str = "VRL";
 /// Used when no `network.json` sits next to the program: the seed nodes of the public testnet.
-pub const DEFAULT_NODES: [&str; 3] = ["seed.vearl.org:9000", "vearl.org:9000", "103.89.12.219:9000"];
+pub const DEFAULT_NODES: [&str; 3] = ["seed.vearl.org:9000", "vearl.org:9000", "194.146.25.92:9000"];
 pub const DEFAULT_EXPLORER: &str = "https://vearl.org";
 pub const FEE_DEFAULT: &str = "0.01";
 
@@ -399,9 +399,10 @@ pub fn send_transfer(node: &str, mnemonic: &Mnemonic, to: &str, amount: u64, fee
         return Err(format!("insufficient balance: {} {SYMBOL} available on {}", fmt_amount(acc.balance), short_addr(&from_addr)));
     }
     let tx0 = Tx { from, nonce: acc.next_nonce, fee, kind: TxKind::Transfer { to, amount } };
+    let cid = vearl_core::net::chain_id(node).map_err(|e| format!("{node}: {e}"))?;
     let tx = match &pqk {
-        Some(k) => SignedTx::new_pq(tx0, k),
-        None => SignedTx::new(tx0, &sk),
+        Some(k) => SignedTx::new_pq_on(&cid, tx0, k),
+        None => SignedTx::new_on(&cid, tx0, &sk),
     };
     match ask(node, &Msg::NewTx(tx.clone()))? {
         Msg::Ack { ok: true, .. } => Ok((tx.id().iter().map(|b| format!("{b:02x}")).collect(), from_addr)),

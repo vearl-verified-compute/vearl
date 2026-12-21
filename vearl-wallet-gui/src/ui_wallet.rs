@@ -5,7 +5,7 @@ use crate::core::*;
 use crate::fx;
 use crate::theme::{self as t, Kind, Tone};
 use crate::ui_start::{column, word_cards};
-use eframe::egui::{self, pos2, vec2, Align, Color32, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder};
+use eframe::egui::{self, pos2, vec2, Align, Color32, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder};
 use vearl_core::wallet::fmt_amount;
 
 pub fn wallet(ui: &mut Ui, a: &mut App) {
@@ -25,7 +25,7 @@ pub fn wallet(ui: &mut Ui, a: &mut App) {
     }
     s.modal_was_open = s.modal.is_some();
 
-    egui::Panel::left("nav").exact_size(236.0).resizable(false).frame(Frame::new().fill(t::BG2).inner_margin(Margin::symmetric(0, 0))).show(ui, |ui| {
+    egui::Panel::left("nav").exact_size(244.0).resizable(false).frame(Frame::new().fill(t::BG).inner_margin(Margin::symmetric(0, 0))).show(ui, |ui| {
         sidebar(ui, logo, s, cmds, demo);
     });
     egui::CentralPanel::default().frame(Frame::new().fill(t::BG).inner_margin(Margin::symmetric(36, 0))).show(ui, |ui| {
@@ -72,7 +72,7 @@ fn sidebar(ui: &mut Ui, logo: &egui::TextureHandle, s: &mut Session, cmds: &mut 
     let ctx = ui.ctx().clone();
     let full = ui.max_rect();
     ui.painter().line_segment([full.right_top(), full.right_bottom()], Stroke::new(1.0, t::LINE));
-    ui.add_space(26.0);
+    ui.add_space(28.0);
     ui.horizontal(|ui| {
         ui.add_space(24.0);
         crate::ui_start::brand(ui, logo, 30.0);
@@ -90,7 +90,7 @@ fn sidebar(ui: &mut Ui, logo: &egui::TextureHandle, s: &mut Session, cmds: &mut 
     // the highlight is drawn first (it slides from item to item), the items on top of it
     let hl = ui.painter().add(egui::Shape::Noop);
     let mut active_top: Option<f32> = None;
-    for (page, n, name) in Page::ALL {
+    for (page, _n, name) in Page::ALL {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
         let on = s.page == page;
         if on {
@@ -98,13 +98,16 @@ fn sidebar(ui: &mut Ui, logo: &egui::TextureHandle, s: &mut Session, cmds: &mut 
         }
         let h = anim::fade(&ctx, resp.id.with("h"), resp.hovered() && !on, 0.15);
         let act = anim::fade(&ctx, resp.id.with("act"), on, 0.3);
+        let pill = rect.shrink2(vec2(12.0, 1.0));
         if h > 0.0 {
-            ui.painter().rect_filled(rect, 0.0, t::alpha(t::INK, (8.0 * h) as u8));
+            ui.painter().rect_filled(pill, t::cr(14.0), t::alpha(t::INK, (9.0 * h) as u8));
         }
-        let col = anim::mix(anim::mix(t::MUTE, t::INK, h), t::MINT, act);
+        let col = anim::mix(anim::mix(t::MUTE, t::INK, h), t::INK, act);
         let shift = 3.0 * h;
-        t::paint_tracked(ui.painter(), pos2(rect.left() + 24.0 + shift, rect.center().y - 7.5), n, &t::mono(11.0), anim::mix(t::DIM, t::MINT, act), 1.2);
-        t::paint_tracked(ui.painter(), pos2(rect.left() + 58.0 + shift, rect.center().y - 8.0), &name.to_uppercase(), &t::mono_medium(12.0), col, 1.6);
+        ui.painter().text(pos2(pill.left() + 18.0 + shift, pill.center().y), egui::Align2::LEFT_CENTER, name, t::sans_medium(14.5), col);
+        if act > 0.0 {
+            ui.painter().circle_filled(pos2(pill.right() - 18.0, pill.center().y), 3.0 * act, t::MINT);
+        }
         if resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
@@ -120,9 +123,8 @@ fn sidebar(ui: &mut Ui, logo: &egui::TextureHandle, s: &mut Session, cmds: &mut 
     }
     if let Some(top) = active_top {
         let y = ctx.animate_value_with_time(egui::Id::new("nav-y"), top, if anim::reduced() { 0.0 } else { 0.32 });
-        let r = Rect::from_min_size(pos2(full.left(), y), vec2(full.width() - 1.0, 42.0));
-        ui.painter().set(hl, egui::Shape::rect_filled(r, 0.0, t::alpha(t::MINT, 13)));
-        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(2.0, r.height())), 0.0, t::MINT);
+        let r = Rect::from_min_size(pos2(full.left() + 12.0, y + 1.0), vec2(full.width() - 25.0, 40.0));
+        ui.painter().set(hl, egui::Shape::rect_filled(r, t::cr(14.0), t::PANEL2));
     }
     // bottom block: the wallet, the network, lock
     let bottom = full.bottom() - 18.0;
@@ -137,7 +139,7 @@ fn sidebar(ui: &mut Ui, logo: &egui::TextureHandle, s: &mut Session, cmds: &mut 
                 Some(Ok(st)) => {
                     match st.genesis_ok {
                         Some(true) => {
-                            ui.label(RichText::new("Network verified").font(t::mono(10.0)).color(t::DIM));
+                            ui.label(RichText::new("Network verified").font(t::sans(12.0)).color(t::DIM));
                         }
                         Some(false) => {
                             ui.label(RichText::new("OTHER NETWORK").font(t::mono_semibold(10.0)).color(t::BAD));
@@ -147,19 +149,19 @@ fn sidebar(ui: &mut Ui, logo: &egui::TextureHandle, s: &mut Session, cmds: &mut 
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(12.0, 18.0), Sense::hover());
                         fx::pulse_dot_timed(&ctx, ui.painter(), r.center(), if st.genesis_ok == Some(false) { t::BAD } else { t::OK });
-                        ui.label(RichText::new(format!("Block {}", fmt_int(st.height))).font(t::mono(12.0)).color(t::INK2));
+                        ui.label(RichText::new(format!("Block {}", fmt_int(st.height))).font(t::sans_medium(13.5)).color(t::INK2));
                     });
                 }
                 Some(Err(_)) => {
                     ui.horizontal(|ui| {
                         t::dot(ui, t::BAD);
-                        ui.label(RichText::new("Offline").font(t::mono(12.0)).color(t::BAD));
+                        ui.label(RichText::new("Offline").font(t::sans_medium(13.5)).color(t::BAD));
                     });
                 }
                 None => {
                     ui.horizontal(|ui| {
                         t::dot(ui, t::WARN);
-                        ui.label(RichText::new("Connecting...").font(t::mono(12.0)).color(t::MUTE));
+                        ui.label(RichText::new("Connecting...").font(t::sans_medium(13.5)).color(t::MUTE));
                     });
                 }
             }
@@ -185,13 +187,11 @@ fn page_title(ui: &mut Ui, n: &str, eyebrow: &str, plain: &str, accent: &str) {
 fn page_title_ex(ui: &mut Ui, n: &str, eyebrow: &str, plain: &str, accent: &str, rule: bool) {
     let (t0, delay) = anim::scene_next(ui.ctx());
     anim::reveal(ui, t0, delay, 10.0, |ui| {
-        t::eyebrow(ui, Some(n), eyebrow);
+        let _ = n;
+        t::eyebrow(ui, None, eyebrow);
         ui.add_space(4.0);
-        t::headline(ui, plain, accent, 38.0);
-        ui.add_space(6.0);
-        if rule {
-            t::nacre_line(ui);
-        }
+        t::headline(ui, plain, accent, 46.0);
+        let _ = rule; // the site has no rule under its titles
     });
     ui.add_space(22.0);
 }
@@ -206,25 +206,26 @@ fn balance_text(ui: &mut Ui, id: &str, v: Option<u64>, loading: bool, size: f32)
             Some(v) => {
                 let shown = anim::count_to(&ctx, egui::Id::new(("balance", id)), v as f64, 0.9).round().max(0.0) as u64;
                 let (int, dec) = fmt_grouped(shown);
-                ui.label(RichText::new(format!("{int}.{}", &dec[..2])).font(t::serif(size)).color(t::INK));
-                ui.label(RichText::new(&dec[2..]).font(t::mono(size * 0.30)).color(t::DIM));
+                ui.label(RichText::new(format!("{int}.{}", &dec[..2])).font(t::sans_semibold(size)).color(t::INK));
+                ui.add_space(size * 0.06);
+                ui.label(RichText::new(&dec[2..]).font(t::mono(size * 0.28)).color(t::DIM));
             }
             None if loading => {
                 fx::skeleton(ui, size * 3.4, size * 0.72);
             }
             None => {
-                ui.label(RichText::new("—").font(t::serif(size)).color(t::DIM));
+                ui.label(RichText::new("—").font(t::sans_semibold(size)).color(t::DIM));
             }
         }
         ui.add_space(12.0);
-        ui.label(RichText::new(SYMBOL).font(t::mono_semibold(size * 0.28)).color(t::MINT));
+        ui.label(RichText::new(SYMBOL).font(t::sans_semibold(size * 0.30)).color(t::MINT));
     });
 }
 
 fn address_box(ui: &mut Ui, id: &str, title: &str, addr: &str) {
     t::label(ui, title);
     ui.add_space(-2.0);
-    Frame::new().fill(t::BG2).stroke(Stroke::new(1.0, t::LINE2)).inner_margin(Margin::symmetric(14, 12)).show(ui, |ui| {
+    Frame::new().fill(t::BG2).stroke(Stroke::new(1.0, t::LINE2)).corner_radius(t::cr(t::R_FIELD)).inner_margin(Margin::symmetric(16, 13)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.add(egui::Label::new(RichText::new(addr).font(t::mono(13.5)).color(t::INK)).wrap().selectable(true));
@@ -242,15 +243,15 @@ fn activity_row(ui: &mut Ui, r: &TxRow, cmds: &mut Vec<Cmd>, explorer: &str) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::click());
     let hv = anim::fade(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
     if hv > 0.0 {
-        ui.painter().rect_filled(rect, 0.0, t::alpha(t::INK, (9.0 * hv) as u8));
+        ui.painter().rect_filled(rect, t::cr(14.0), t::alpha(t::INK, (9.0 * hv) as u8));
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     let incoming = r.direction == "in";
     let c = if incoming { t::MINT } else { t::LAV };
-    let ic = pos2(rect.left() + 22.0, rect.center().y);
-    ui.painter().rect_stroke(Rect::from_center_size(ic, vec2(30.0, 30.0)), 0.0, Stroke::new(1.0, t::alpha(c, 110)), StrokeKind::Inside);
+    let ic = pos2(rect.left() + 28.0, rect.center().y);
+    ui.painter().circle_stroke(ic, 15.0, Stroke::new(1.0, t::alpha(c, 110)));
     // arrow down-left (received) or up-right (sent)
     let (d1, d2) = if incoming { (vec2(5.0, -5.0), vec2(-5.0, 5.0)) } else { (vec2(-5.0, 5.0), vec2(5.0, -5.0)) };
     let st = Stroke::new(1.6, c);
@@ -260,16 +261,16 @@ fn activity_row(ui: &mut Ui, r: &TxRow, cmds: &mut Vec<Cmd>, explorer: &str) {
     ui.painter().line_segment([head, head + h1], st);
     ui.painter().line_segment([head, head + h2], st);
     let title = if r.label == "Transfer" { if incoming { "Received".to_string() } else { "Sent".to_string() } } else { r.label.clone() };
-    ui.painter().text(pos2(rect.left() + 52.0, rect.top() + 14.0), egui::Align2::LEFT_TOP, title, t::sans_semibold(15.5), t::INK);
+    ui.painter().text(pos2(rect.left() + 58.0, rect.top() + 14.0), egui::Align2::LEFT_TOP, title, t::sans_semibold(15.5), t::INK);
     let who = r.counterparty.as_deref().map(|a| format!("{} {}", if incoming { "from" } else { "to" }, short_addr(a))).unwrap_or_else(|| short_addr(&r.id));
-    ui.painter().text(pos2(rect.left() + 52.0, rect.top() + 38.0), egui::Align2::LEFT_TOP, who, t::mono(12.0), t::MUTE);
+    ui.painter().text(pos2(rect.left() + 58.0, rect.top() + 38.0), egui::Align2::LEFT_TOP, who, t::mono(12.0), t::MUTE);
     if let Some(v) = r.amount {
         let (int, dec) = fmt_grouped(v);
         ui.painter().text(pos2(rect.right() - 16.0, rect.top() + 12.0), egui::Align2::RIGHT_TOP, format!("{}{int}.{}", if r.label == "Transfer" { if incoming { "+" } else { "-" } } else { "" }, &dec[..2]), t::mono_medium(17.0), if incoming { t::MINT } else { t::INK });
     }
     let status = if r.pending { "PENDING".to_string() } else { r.confirmations.map_or("CONFIRMED".to_string(), |c| format!("{} CONFIRMATION{}", c, if c == 1 { "" } else { "S" })) };
     ui.painter().text(pos2(rect.right() - 16.0, rect.top() + 40.0), egui::Align2::RIGHT_TOP, status, t::mono(10.0), if r.pending { t::WARN } else { t::DIM });
-    ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t::LINE));
+    ui.painter().line_segment([rect.left_bottom() + vec2(14.0, 0.0), rect.right_bottom() - vec2(14.0, 0.0)], Stroke::new(1.0, t::LINE));
     if resp.clicked() && !r.id.is_empty() {
         cmds.push(explorer_link(explorer, &r.id));
     }
@@ -434,7 +435,7 @@ fn qr_matrix(data: &str) -> Option<(usize, Vec<bool>)> {
 
 fn paint_qr(ui: &mut Ui, data: &str, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+    ui.painter().rect_filled(rect, t::cr(16.0), Color32::from_rgb(0xf5, 0xf5, 0xf7));
     if let Some((w, cells)) = qr_matrix(data) {
         let quiet = 2.0;
         let cell = size / (w as f32 + 2.0 * quiet);
@@ -442,7 +443,7 @@ fn paint_qr(ui: &mut Ui, data: &str, size: f32) {
             for x in 0..w {
                 if cells[y * w + x] {
                     let p = rect.min + vec2((x as f32 + quiet) * cell, (y as f32 + quiet) * cell);
-                    ui.painter().rect_filled(Rect::from_min_size(p, vec2(cell + 0.4, cell + 0.4)), 0.0, Color32::from_rgb(0x07, 0x08, 0x0b));
+                    ui.painter().rect_filled(Rect::from_min_size(p, vec2(cell + 0.4, cell + 0.4)), 0.0, Color32::BLACK);
                 }
             }
         }
@@ -579,7 +580,7 @@ fn rewards(ui: &mut Ui, s: &mut Session, cmds: &mut Vec<Cmd>) {
                         ui.set_min_width(120.0);
                         t::label(ui, k);
                         ui.add_space(-2.0);
-                        ui.label(RichText::new(v).font(t::serif(30.0)).color(t::INK));
+                        ui.label(RichText::new(v).font(t::sans_semibold(30.0)).color(t::INK));
                     });
                 };
                 ui.horizontal_wrapped(|ui| {
@@ -637,7 +638,7 @@ fn rewards(ui: &mut Ui, s: &mut Session, cmds: &mut Vec<Cmd>) {
             for (k, v) in [("Address", &l.address), ("Message", &l.message), ("Signature", &l.signature)] {
                 t::label(ui, k);
                 ui.add_space(-2.0);
-                Frame::new().fill(t::BG2).stroke(Stroke::new(1.0, t::LINE2)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+                Frame::new().fill(t::BG2).stroke(Stroke::new(1.0, t::LINE2)).corner_radius(t::cr(t::R_FIELD)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(egui::Label::new(RichText::new(v.as_str()).font(t::mono(12.0)).color(t::INK2)).wrap().selectable(true));
                 });
@@ -692,7 +693,7 @@ fn tools(ui: &mut Ui, s: &mut Session, cmds: &mut Vec<Cmd>) {
             for (k, v) in [("Address", &l.address), ("Message", &l.message), ("Signature", &l.signature)] {
                 t::label(ui, k);
                 ui.add_space(-2.0);
-                Frame::new().fill(t::BG2).stroke(Stroke::new(1.0, t::LINE2)).inner_margin(Margin::symmetric(12, 9)).show(ui, |ui| {
+                Frame::new().fill(t::BG2).stroke(Stroke::new(1.0, t::LINE2)).corner_radius(t::cr(t::R_FIELD)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(egui::Label::new(RichText::new(v.as_str()).font(t::mono(12.0)).color(t::INK2)).wrap().selectable(true));
                 });
@@ -867,7 +868,7 @@ fn settings_page(ui: &mut Ui, s: &mut Session, cmds: &mut Vec<Cmd>, app_settings
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            for (name, url) in [("Website", "https://vearl.org"), ("Source code", "https://github.com/vearl-verified-compute/vearl"), ("Discord", "https://discord.gg/jya8meKnvM")] {
+            for (name, url) in [("Website", "https://vearl.org"), ("Source code", "https://github.com/vearl-verified-compute/vearl"), ("Discord", "https://discord.com/invite/8UxEtX9mE4")] {
                 if t::link(ui, name).clicked() {
                     cmds.push(Cmd::Link(url.into()));
                 }
@@ -880,7 +881,7 @@ fn settings_page(ui: &mut Ui, s: &mut Session, cmds: &mut Vec<Cmd>, app_settings
 // ------------------------------------------------------------------------------------------------ dialogs
 
 fn modal_frame() -> Frame {
-    Frame::new().fill(t::PANEL).stroke(Stroke::new(1.0, t::LINE2)).inner_margin(Margin::same(28))
+    Frame::new().fill(t::PANEL).stroke(Stroke::new(1.0, t::LINE2)).corner_radius(t::cr(t::R_CARD + 2.0)).inner_margin(Margin::same(30))
 }
 
 /// An address in groups of four characters, to be compared with the eyes.

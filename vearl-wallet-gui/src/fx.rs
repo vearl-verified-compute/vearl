@@ -39,40 +39,49 @@ fn add_dot(mesh: &mut egui::epaint::Mesh, c: Pos2, r: f32, col: Color32) {
     }
 }
 
-/// A sphere of dots lit from a point that slowly circles it; dots near `pointer` swell.
-/// `opacity` 0..1; `now` is the time in seconds (the sphere is drawn as a function of it).
+/// The orb of the site: dots laid on a sphere along a golden spiral, big and bright where the sphere faces us, small and faint towards the
+/// edge, in the nacre gradient, turning slowly. Dots near `pointer` swell. `step` is the rough distance between two dots in a flat
+/// grid of the same radius (it only sets how many dots there are). `opacity` 0..1; `now` is the time in seconds.
 pub fn sphere(p: &Painter, center: Pos2, radius: f32, step: f32, opacity: f32, now: f64, pointer: Option<Pos2>) {
-    let n = (radius / step).ceil() as i32;
-    let a = now as f32 * 0.28;
-    let (lx, ly) = (a.cos() * 0.62, a.sin() * 0.62 - 0.30);
-    let mut mesh = egui::epaint::Mesh::default();
-    for gy in -n..=n {
-        for gx in -n..=n {
-            let off = vec2(gx as f32 * step, gy as f32 * step);
-            let d = off.length() / radius;
-            if d >= 1.0 {
-                continue;
-            }
-            let nz = (1.0 - d * d).sqrt();
-            let light = (-(off.x / radius) * lx * 0.9 - (off.y / radius) * ly * 0.9 + nz * 0.62).clamp(0.0, 1.0);
-            let wave = 1.0 + 0.10 * ((now as f32 * 1.1) + (gx as f32 * 0.33) + (gy as f32 * 0.27)).sin();
-            let mut r = step * 0.5 * (0.12 + 0.95 * light) * wave;
-            let pos = center + off;
-            let mut boost = 0.0;
-            if let Some(m) = pointer {
-                let dist = (m - pos).length();
-                boost = (1.0 - dist / 120.0).clamp(0.0, 1.0);
-                boost = boost * boost * (3.0 - 2.0 * boost);
-                r += step * 0.28 * boost;
-            }
-            if r < 0.6 {
-                continue;
-            }
-            let u = ((off.x + off.y) / (2.0 * radius) * 0.5 + 0.5).clamp(0.0, 1.0);
-            let col = mix(nacre(u), t::MINT_HOVER, boost * 0.6);
-            let alpha = (opacity * 255.0 * (0.35 + 0.65 * light) + boost * 60.0).clamp(0.0, 255.0) as u8;
-            add_dot(&mut mesh, pos, r, t::alpha(col, alpha));
+    let n = ((0.85 * TAU * (radius / step).powi(2)) as usize).clamp(160, 3000);
+    let gold = std::f32::consts::PI * (3.0 - 5f32.sqrt());
+    let (spin, tilt) = (0.55 + now as f32 * 0.16, -0.38f32);
+    let (cs, ss, ct, st) = (spin.cos(), spin.sin(), tilt.cos(), tilt.sin());
+    let spacing = radius * (TAU / n as f32).sqrt();
+    let mut pts: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(n / 2 + 8); // x, y, depth, colour position
+    for i in 0..n {
+        let y = 1.0 - 2.0 * (i as f32 + 0.5) / n as f32;
+        let r = (1.0 - y * y).sqrt();
+        let th = i as f32 * gold;
+        let (px, pz) = (th.cos() * r, th.sin() * r);
+        let x1 = px * cs + pz * ss;
+        let z1 = -px * ss + pz * cs;
+        let qy = y * ct - z1 * st;
+        let qz = y * st + z1 * ct;
+        if qz < -0.02 {
+            continue;
         }
+        let u = 0.5 + 0.5 * (pz.atan2(px) + y * 2.6 + 0.8).sin();
+        pts.push((x1, qy, qz.max(0.0), u));
+    }
+    pts.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let mut mesh = egui::epaint::Mesh::default();
+    for (x, y, d, u) in pts {
+        let pos = center + vec2(x, y) * radius;
+        let mut r = spacing * (0.13 + 0.43 * d.powf(1.4));
+        let mut boost = 0.0;
+        if let Some(m) = pointer {
+            let dist = (m - pos).length();
+            boost = (1.0 - dist / 120.0).clamp(0.0, 1.0);
+            boost = boost * boost * (3.0 - 2.0 * boost);
+            r += spacing * 0.22 * boost;
+        }
+        if r < 0.55 {
+            continue;
+        }
+        let col = mix(mix(nacre(u), Color32::WHITE, 0.26 * d.powf(2.4)), t::MINT_HOVER, boost * 0.6);
+        let alpha = (opacity * 255.0 * (0.30 + 0.70 * d.powf(0.9)) + boost * 60.0).clamp(0.0, 255.0) as u8;
+        add_dot(&mut mesh, pos, r, t::alpha(col, alpha));
     }
     p.add(Shape::mesh(mesh));
 }
@@ -100,7 +109,7 @@ pub fn skeleton(ui: &mut Ui, w: f32, h: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
     let now = crate::anim::time(ui.ctx()) as f32;
     let p = ui.painter().with_clip_rect(rect);
-    p.rect_filled(rect, 0.0, t::alpha(t::LINE2, 90));
+    p.rect_filled(rect, t::cr(rect.height().min(14.0) / 2.0), t::alpha(t::LINE2, 90));
     let x = rect.left() + ((now * 0.7) % 1.7 - 0.35) * rect.width();
     let band = rect.width() * 0.35;
     let mut mesh = egui::epaint::Mesh::default();
