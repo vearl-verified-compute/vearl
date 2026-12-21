@@ -1,0 +1,460 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Vearl Testnet 2 · Four AI models. Every answer proven.</title>
+<meta name="description" content="Vearl Testnet 2 brings four AI models of 4 to 6 billion parameters to a proof-of-useful-work chain. Every answer is computed twice, blind, and proven before anyone is paid.">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="/fonts/instrument-sans-normal-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/instrument-serif-italic-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/fonts/fonts.css">
+<link rel="stylesheet" href="/assets/t2.css">
+</head>
+<body class="has-banner no-js">
+<a class="skip" href="#main">Skip to content</a>
+<div class="banner" id="preview-note"><i></i>Private preview · Testnet 2 · not public, not indexed</div>
+
+<header class="nav" id="nav">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="Vearl Testnet 2, home"><img src="/mark.svg" alt="" width="22" height="22">vearl<span class="t2">Testnet 2</span></a>
+    <ul id="menu">
+      <li><a href="#models" data-sec="models">The four</a></li>
+      <li><a href="#proof" data-sec="proof">How it is proven</a></li>
+      <li><a href="/models/">Models</a></li>
+      <li><a href="/protocol/">Protocol</a></li>
+      <li><a href="/whitepaper/">Whitepaper</a></li>
+      <li><a href="#run" data-sec="run">Run a node</a></li>
+      <li><a href="#faq" data-sec="faq">FAQ</a></li>
+    </ul>
+    <a class="pill" href="https://discord.com/invite/8UxEtX9mE4" target="_blank" rel="noopener">Discord</a>
+    <button class="burger" id="burger" aria-label="Open the menu" aria-expanded="false" aria-controls="menu"><span></span><span></span></button>
+  </div>
+</header>
+
+<main id="main">
+
+<!-- ============================================================ HERO -->
+<section class="hero" id="top">
+  <div class="wrap">
+    <p class="eyebrow rv">Testnet 2</p>
+    <h1 class="lines rv d1"><span class="ln"><span>Four AI models.</span></span><span class="ln"><span class="grad">Every answer proven.</span></span></h1>
+    <p class="lede rv d2">Models of four to six billion parameters now run on the Vearl chain. GPU miners compute every answer twice, blind to each other. The chain checks it before anyone is paid.</p>
+    <div class="launch rv d3" id="launch"><span class="l-date"><b>Launch</b> Tuesday 12 January 2027 · 14:00 UTC</span><span class="l-sep" aria-hidden="true"></span><span class="l-cd" id="l-cd">12 Jan 2027</span><span class="l-local" id="l-local"></span></div>
+    <div class="ctas rv d3">
+      <a class="btn fill" href="#models">Meet the four</a>
+      <a class="btn line" href="#proof">See how it is proven</a>
+    </div>
+  </div>
+  <div class="hero-stage rv d4" aria-hidden="true">
+    <div class="hero-glow"></div>
+    <canvas id="orb" width="1400" height="900"></canvas>
+  </div>
+  <span class="scroll-cue" aria-hidden="true"></span>
+</section>
+
+<!-- ============================================================ THE FILM -->
+<section class="sec film-sec" id="film" aria-label="The film">
+  <div class="wrap">
+    <div class="head center rv">
+      <p class="eyebrow">The film</p>
+      <h2 class="big">An answer you can <span class="serif grad">check.</span></h2>
+    </div>
+    <div class="film rv d1" id="film-box">
+      <video id="film-video" controls preload="none" playsinline poster="/assets/film/vearl-t2-film-v4-poster.jpg" aria-label="Vearl Testnet 2, the film. 45 seconds.">
+        <source src="/assets/film/vearl-t2-film-v4-1080.mp4" type="video/mp4">
+        <track kind="captions" src="/assets/film/vearl-t2-film-v4-en.vtt" srclang="en" label="English">
+      </video>
+      <button class="film-play" id="film-play" type="button" aria-label="Play the film"><span aria-hidden="true"></span></button>
+    </div>
+    <p class="film-cap rv d2">45 seconds · sound on</p>
+  </div>
+</section>
+
+<!-- ============================================================ STATEMENT -->
+<section class="sec statement" aria-label="The idea">
+  <div class="wrap">
+    <p class="words" id="words">Today you trust a company's server and hope the answer is the one the model gave. On Vearl, two machines that have never met compute the same answer, in secret, down to the last bit. If they differ, the chain finds the exact operation where one of them lied, and takes its deposit.</p>
+  </div>
+</section>
+
+<!-- ============================================================ THE FOUR -->
+<section class="sec light" id="models">
+  <div class="wrap">
+    <div class="head center rv">
+      <p class="eyebrow">The lineup</p>
+      <h2 class="big">Meet the four.</h2>
+      <p class="lede">Four models, chosen to be as different as possible. Each one runs in exact integer arithmetic, so every machine gets the same bits.</p>
+    </div>
+    <div class="lineup">
+      <article class="card c1 rv">
+        <div class="txt">
+          <p class="kicker">Qwen3-Embedding-4B</p>
+          <h3>Understands <span class="serif">meaning.</span></h3>
+          <p>Turns any text into 2,560 numbers that capture what it means. Search, matching, recommendations, clustering.</p>
+          <div class="meta"><span class="chip">4 B parameters</span><span class="chip">36 layers</span><span class="chip">757 operations</span></div>
+          <p class="go"><a class="more" href="/models/#embedding">Learn more</a></p>
+        </div>
+        <div class="art"><canvas data-art="embed" aria-hidden="true"></canvas></div>
+      </article>
+      <article class="card c2 rv d1">
+        <div class="txt">
+          <p class="kicker">Qwen3-4B</p>
+          <h3>Writes <span class="serif">and answers.</span></h3>
+          <p>A chat model. The whole reply is one job: every token is committed to, and any single one can be challenged.</p>
+          <div class="meta"><span class="chip">4 B parameters</span><span class="chip">36 layers</span><span class="chip">152k-word vocabulary</span></div>
+          <p class="go"><a class="more" href="/models/#chat">Learn more</a></p>
+        </div>
+        <div class="art"><div class="code" data-art="text" aria-hidden="true"></div></div>
+      </article>
+      <article class="card c3 rv">
+        <div class="txt">
+          <p class="kicker">Pythagoras-Prover-4B</p>
+          <h3>Proves <span class="serif">theorems.</span></h3>
+          <p>Writes formal proofs in Lean 4. Lean checks the proof; Vearl checks that the model really produced it.</p>
+          <div class="meta"><span class="chip">4 B parameters</span><span class="chip">Lean 4</span><span class="chip">Apache-2.0</span></div>
+          <p class="go"><a class="more" href="/models/#prover">Learn more</a></p>
+        </div>
+        <div class="art"><div class="code" data-art="lean" aria-hidden="true"></div></div>
+      </article>
+      <article class="card c4 rv d1">
+        <div class="txt">
+          <p class="kicker">ESMC-6B</p>
+          <h3>Reads <span class="serif">proteins.</span></h3>
+          <p>A protein language model. Gives every amino acid of a sequence its own vector, the starting point for structure and function work.</p>
+          <div class="meta"><span class="chip">6 B parameters</span><span class="chip">80 layers</span><span class="chip">2,081 operations</span></div>
+          <p class="go"><a class="more" href="/models/#protein">Learn more</a></p>
+        </div>
+        <div class="art"><canvas data-art="protein" aria-hidden="true"></canvas></div>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ HOW IT IS PROVEN (sticky story) -->
+<section class="sec story" id="proof">
+  <div class="wrap">
+    <div class="head rv">
+      <p class="eyebrow">How it is proven</p>
+      <h2 class="big">Nobody trusts the miner.<br><span class="serif grad">Everybody can check.</span></h2>
+      <p class="lede">Re-running a four-billion-parameter model on every node would be absurd. So the chain never does. It makes strangers do it, and only steps in when they disagree.</p>
+    </div>
+    <div class="story-grid">
+      <ol class="steps" id="steps">
+        <li data-step="0">
+          <h3>You ask.</h3>
+          <p>A client sends a prompt and locks the payment in <b>escrow</b> on the chain. The price follows the compute: about <b>1 VRL</b> for a short text, a few for a long one.</p>
+        </li>
+        <li data-step="1">
+          <h3>The chain picks two strangers.</h3>
+          <p>Two executors (three for big jobs) are drawn at random among the miners that hold the model and a deposit. The draw uses a block that <b>does not exist yet</b> when you ask: nobody can aim for it.</p>
+        </li>
+        <li data-step="2">
+          <h3>Each one works alone.</h3>
+          <p>Each executor runs the whole model and hashes every tensor. It publishes only a <b>sealed commitment</b>. There is nothing to copy from a neighbour, because there is nothing to see yet.</p>
+        </li>
+        <li data-step="3">
+          <h3>Unseal.</h3>
+          <p>Both reveal. Same fingerprint, <b>bit for bit</b>? The answer is agreed by two independent executions, and you can use it right away.</p>
+        </li>
+        <li data-step="4">
+          <h3>Anyone can object.</h3>
+          <p>A five-minute window opens. Any miner holding the model can recompute the job and challenge it. A correct objection wins <b>half of the cheater's deposit</b>.</p>
+        </li>
+        <li data-step="5">
+          <h3>Then, and only then, payment.</h3>
+          <p>The executors are paid after the window closes, and their deposits come back. <b>Payment never happens before.</b></p>
+        </li>
+      </ol>
+      <div class="stage-wrap">
+        <div class="stage" id="stage" data-step="0">
+          <svg viewBox="0 0 640 500" role="img" aria-label="Diagram: the client locks an escrow, the chain draws two executors, each commits a sealed hash, they reveal identical results, a challenge window runs, then they are paid.">
+            <defs>
+              <linearGradient id="gradbar" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#9ff0e2"/><stop offset=".6" stop-color="#b9a6ff"/><stop offset="1" stop-color="#f4bcd6"/></linearGradient>
+            </defs>
+            <!-- wires -->
+            <path class="wire" d="M119 122 V398"/>
+            <path class="wire w-draw draw" d="M300 398 V96 H410 M300 266 H410"/>
+            <text class="t-mono t-dim draw" x="308" y="246" font-size="11">drawn from block h+2</text>
+            <!-- client -->
+            <rect class="box" x="24" y="26" width="190" height="96" rx="18"/>
+            <text x="44" y="58" font-size="17" font-weight="600">Client</text>
+            <text class="t-dim" x="44" y="78" font-size="12.5">asks one question</text>
+            <text class="t-mono prompt" x="44" y="104" font-size="12">prompt · 8 tokens</text>
+            <text class="t-mono answer fade fc-7ee0a2" x="44" y="104" font-size="12" >answer ✓ usable now</text>
+            <!-- chain -->
+            <text class="t-mono t-dim" x="24" y="388" font-size="11" letter-spacing="1.5">THE CHAIN</text>
+            <g class="chain">
+              <rect class="blk" x="24" y="402" width="58" height="44" rx="9"/><rect class="blk" x="92" y="402" width="58" height="44" rx="9"/><rect class="blk" x="160" y="402" width="58" height="44" rx="9"/>
+              <rect class="blk" x="228" y="402" width="58" height="44" rx="9"/><rect class="blk" x="296" y="402" width="58" height="44" rx="9"/><rect class="blk" x="364" y="402" width="58" height="44" rx="9"/>
+            </g>
+            <g class="escrow-in fade">
+              <circle class="coin" cx="53" cy="424" r="11"/>
+              <text class="t-mono fc-f0c674" x="70" y="428" font-size="11" >escrow locked</text>
+            </g>
+            <!-- executor A -->
+            <rect class="box exec-a" x="410" y="26" width="206" height="140" rx="20"/>
+            <text x="430" y="58" font-size="17" font-weight="600">Executor A</text>
+            <text class="t-dim" x="430" y="78" font-size="12.5">holds the model · 5 VRL bond</text>
+            <rect x="430" y="96" width="166" height="8" rx="4" fill="#222226"/>
+            <rect class="bar" x="430" y="96" width="166" height="8" rx="4"/>
+            <text class="t-mono sealed fade fc-b9a6ff" x="430" y="128" font-size="12.5" >sealed 7f3a…c91e</text>
+            <text class="t-mono agree fade fc-7ee0a2" x="430" y="128" font-size="12.5" >root 0a17…839f</text>
+            <text class="t-mono paid fade fc-f0c674" x="430" y="152" font-size="12" >paid · bond released</text>
+            <!-- executor B -->
+            <rect class="box exec-b" x="410" y="196" width="206" height="140" rx="20"/>
+            <text x="430" y="228" font-size="17" font-weight="600">Executor B</text>
+            <text class="t-dim" x="430" y="248" font-size="12.5">holds the model · 5 VRL bond</text>
+            <rect x="430" y="266" width="166" height="8" rx="4" fill="#222226"/>
+            <rect class="bar" x="430" y="266" width="166" height="8" rx="4"/>
+            <text class="t-mono sealed fade fc-b9a6ff" x="430" y="298" font-size="12.5" >sealed 2d90…41be</text>
+            <text class="t-mono agree fade fc-7ee0a2" x="430" y="298" font-size="12.5" >root 0a17…839f</text>
+            <text class="t-mono paid fade fc-f0c674" x="430" y="322" font-size="12" >paid · bond released</text>
+            <g class="agree fade">
+              <rect x="468" y="169" width="90" height="24" rx="12" fill="#14231a" stroke="#2f6a45"/>
+              <text class="t-mono fc-a8f0c2" x="513" y="185" font-size="11.5" text-anchor="middle" >identical</text>
+            </g>
+            <!-- challenge window -->
+            <g class="timer fade">
+              <text class="t-mono t-dim" x="555" y="374" font-size="11" text-anchor="middle" letter-spacing="1.2">CHALLENGE WINDOW</text>
+              <circle cx="555" cy="430" r="46" fill="none" stroke="#222226" stroke-width="3"/>
+              <circle class="ring" cx="555" cy="430" r="46" transform="rotate(-90 555 430)"/>
+              <text class="t-mono" x="555" y="436" font-size="17" text-anchor="middle">5:00</text>
+            </g>
+            <g class="watcher fade">
+              <circle cx="470" cy="430" r="17" fill="#17171a" stroke="#34343a"/>
+              <ellipse cx="470" cy="430" rx="8" ry="5" fill="none" stroke="#b9a6ff" stroke-width="1.6"/><circle cx="470" cy="430" r="2.2" fill="#b9a6ff"/>
+              <text class="t-mono t-dim" x="470" y="468" font-size="11" text-anchor="middle">any holder</text>
+            </g>
+          </svg>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ CATCH A CHEAT -->
+<section class="sec hunt" id="hunt">
+  <div class="wrap">
+    <div class="head rv">
+      <p class="eyebrow">When they disagree</p>
+      <h2 class="big">Catching a cheat takes <span class="serif grad">17 questions.</span></h2>
+      <p class="lede">The chain does not re-run the model. It asks both executors for the fingerprint of each half of the computation, keeps the half where they differ, and repeats. A few rounds later it holds one cell of one operation, and recomputes only that.</p>
+    </div>
+    <div class="hunt-box rv d1" id="hunt-box">
+      <div class="hunt-top">
+        <div class="stages" id="hunt-stages"><span>Operations</span><span>Inside one tensor</span><span>One cell</span></div>
+        <div class="mono chip" id="hunt-round">Round 0 / 17</div>
+      </div>
+      <div class="hunt-strip" id="strip" aria-hidden="true"></div>
+      <div class="hunt-rows">
+        <div class="who" id="who-a"><h4>Executor A <em>honest</em></h4><div class="hashes"><div id="a-l"><span>left</span><span>––––</span></div><div id="a-r"><span>right</span><span>––––</span></div></div></div>
+        <div class="who cheater" id="who-b"><h4>Executor B <em>one wrong value</em></h4><div class="hashes"><div id="b-l"><span>left</span><span>––––</span></div><div id="b-r"><span>right</span><span>––––</span></div></div></div>
+      </div>
+      <div class="hunt-stats">
+        <div><b id="st-range">757</b><span id="st-range-l">operations in doubt</span></div>
+        <div><b id="st-rounds">0</b><span>rounds played</span></div>
+        <div><b id="st-bytes">0 B</b><span>evidence posted</span></div>
+        <div><b id="st-rerun">0</b><span>operations re-run by the chain</span></div>
+      </div>
+      <p class="hunt-msg" id="hunt-msg" aria-live="polite">Both executors ran the same model on the same text. One of them is about to change a single number.</p>
+      <div class="hunt-actions"><button class="btn fill" id="hunt-go" type="button">Make one executor cheat</button></div>
+    </div>
+    <p class="note d rv" id="hunt-note">An illustration of a measured dispute: one wrong cell in the 757-operation Qwen3-Embedding-4B program ended in 17 to 18 rounds and about 13 KB of evidence in total.</p>
+  </div>
+</section>
+
+<!-- ============================================================ NUMBERS -->
+<section class="sec light" id="numbers">
+  <div class="wrap">
+    <div class="head center rv">
+      <p class="eyebrow">By the numbers</p>
+      <h2 class="big">Exact. Fast. <span class="serif">Checked.</span></h2>
+    </div>
+    <div class="numbers">
+      <div class="num wide dark rv">
+        <div class="v" data-count="18" data-suffix="×">0</div>
+        <h3>Faster with a GPU</h3>
+        <p>One generation step at 1,000 tokens of context on Qwen3-4B: 169 s of matrix work on four CPU cores, 9.4 s with one NVIDIA A10. Same bits.</p>
+        <div class="speed" aria-hidden="true">
+          <div class="row"><span>4 CPU cores</span><div class="track"><div class="fillbar cpu"></div></div><b>169 s</b></div>
+          <div class="row"><span>NVIDIA A10</span><div class="track"><div class="fillbar gpu"></div></div><b>9.4 s</b></div>
+        </div>
+      </div>
+      <div class="num rv d1">
+        <div class="v">0<small>bits</small></div>
+        <h3>of difference</h3>
+        <p>between the GPU and the reference CPU result, on all four models: the same trace root, the same output.</p>
+      </div>
+      <div class="num rv">
+        <div class="v" data-count="17" data-suffix="">0</div>
+        <h3>rounds to find a lie</h3>
+        <p>One wrong cell in a 757-operation model: 17 to 18 rounds, about 13 KB of evidence.</p>
+      </div>
+      <div class="num rv d1">
+        <div class="v">0.998</div>
+        <h3>fidelity to the original</h3>
+        <p>Cosine similarity of the integer Qwen3-Embedding-4B with the floating-point original. STS-B score 0.8693 against 0.8687.</p>
+      </div>
+      <div class="num rv d2">
+        <div class="v" data-count="1024" data-suffix="" data-sep="1">0</div>
+        <h3>tokens per job</h3>
+        <p>The longest prompt plus answer one job can hold today, on any of the four models.</p>
+      </div>
+    </div>
+    <p class="note rv">Speed: Qwen3-4B, prefix of 1,000 tokens, executed on four CPU cores of the build server versus its NVIDIA A10 (hashing of the trace, about 3.5 s on four cores, not included). Fidelity: Qwen3-Embedding-4B, measured against the floating-point model.</p>
+  </div>
+</section>
+
+<!-- ============================================================ RUN A NODE -->
+<section class="sec" id="run">
+  <div class="wrap">
+    <div class="split">
+      <div>
+        <p class="eyebrow rv">Run a node</p>
+        <h2 class="big rv d1">Your GPU, doing the <span class="serif grad">thinking.</span></h2>
+        <p class="lede rv d2 mt22">Executors earn the job price and stay honest because their own deposit is on the line. Bring a GPU, a deposit, and a model.</p>
+        <ul class="facts rv d3 mt34">
+          <li><span>Hardware</span><div>An <b>NVIDIA GPU, Ampere or newer</b> (RTX 30 and 40 series, A10, A100, H100). Video memory about the size of the model file, 4 to 6.5 GB per model, plus a few hundred MB.</div></li>
+          <li><span>Deposit</span><div>A bond of <b>5 VRL</b> by default, enough for jobs up to about 5.5 VRL. A higher bond serves bigger jobs.</div></li>
+          <li><span>Earnings</span><div>The escrow of each job, after the 10 % burn, <b>shared equally</b> between the executors, after the five-minute challenge window.</div></li>
+          <li><span>Watching</span><div>Any holder can recompute agreed jobs and challenge a wrong one: a correct challenge wins <b>half of the cheater's deposit</b>.</div></li>
+        </ul>
+        <p class="note d rv mt20">Model files, the miner build and the download manifest are published at launch.</p>
+      </div>
+      <div class="gpu-art rv d2" aria-hidden="true"><canvas id="gpu-art" width="900" height="780"></canvas></div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ ECONOMICS -->
+<section class="sec light" id="economics">
+  <div class="wrap">
+    <div class="head rv">
+      <p class="eyebrow">Money</p>
+      <h2 class="big">Cheating costs more <span class="serif">than it pays.</span></h2>
+      <p class="lede">Every executor locks a stake equal to the job's net escrow. The most a liar can win is what the job pays. The least it can lose is the same amount.</p>
+    </div>
+    <div class="flow">
+      <div class="f rv"><span class="n">01</span><h3>Escrow</h3><p>The client locks the price. 10 % is burned at once.</p></div>
+      <div class="f rv d1"><span class="n">02</span><h3>Stake</h3><p>Each drawn executor locks a stake equal to the net escrow, at least 1 VRL.</p></div>
+      <div class="f rv d2"><span class="n">03</span><h3>Honest</h3><p>After the window: the escrow is shared equally, stakes come back.</p></div>
+      <div class="f rv d3"><span class="n">04</span><h3>Caught</h3><p>The liar's stake is split: half to the honest executors, half burned.</p></div>
+    </div>
+    <div class="tbl-wrap rv">
+      <table class="t">
+        <thead><tr><th>Model</th><th>Input</th><th>Compute</th><th>Floor price</th></tr></thead>
+        <tbody>
+          <tr><td>Qwen3-Embedding-4B</td><td class="n">8 / 200 tokens</td><td class="n">29 / 738 GMAC</td><td class="n">1.06 / 2.48 VRL</td></tr>
+          <tr><td>Qwen3-4B</td><td class="n">8 / 200 tokens</td><td class="n">29 / 739 GMAC</td><td class="n">1.06 / 2.48 VRL</td></tr>
+          <tr><td>Pythagoras-Prover-4B</td><td class="n">500 tokens</td><td class="n">1,891 GMAC</td><td class="n">4.78 VRL</td></tr>
+          <tr><td>ESMC-6B</td><td class="n">100 / 300 residues</td><td class="n">638 / 1,940 GMAC</td><td class="n">2.28 / 4.88 VRL</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note rv">Minimum escrow for two executions (k = 2). The chain refuses a job that pays less than its compute. These are testnet values, to be tuned from measurements; testnet tokens have no value.</p>
+  </div>
+</section>
+
+<!-- ============================================================ REWARDS -->
+<section class="sec" id="rewards">
+  <div class="wrap">
+    <div class="head center rv">
+      <p class="eyebrow">Rewards</p>
+      <h2 class="big">Two weeks. <span class="serif grad">A bigger share.</span></h2>
+      <p class="lede">Testnet 2 runs for two weeks. Everyone who helps secure it, miners first, shares a pool of the future mainnet that is larger than the one of Testnet 1.</p>
+    </div>
+    <div class="wp-stats c3 rv d1">
+      <div><b>2 weeks</b><span>12 to 26 January 2027, from 14:00 UTC</span></div>
+      <div><b>1.05 %</b><span>of the maximum mainnet supply, for the contributors of this testnet</span></div>
+      <div><b>+50 %</b><span>against Testnet 1, whose pool was 0.7 %</span></div>
+    </div>
+    <p class="note rv">The team commits 7 % of the maximum mainnet supply (56,064,000 VRL) to the contributors of five public testnets, and each one gets more than the last: 0.7 %, 1.05 %, 1.4 %, 1.75 % and 2.1 %. Testnet 2 is the second, so its pool is 588,672 VRL, against 392,448 for the first. The rules for sharing it are published with the launch announcement. No mainnet date, price or value is promised. Testnet tokens have no value.</p>
+  </div>
+</section>
+
+<!-- ============================================================ HONEST LIST -->
+<section class="sec" id="open">
+  <div class="wrap">
+    <div class="head rv">
+      <p class="eyebrow">What is not done</p>
+      <h2 class="big">Said plainly.</h2>
+      <p class="lede">A testnet exists to find what is wrong. Here is what we already know.</p>
+    </div>
+    <ul class="honest">
+      <li class="rv"><h3><i></i>One GPU model so far</h3><p>Bit-exactness is measured on the NVIDIA A10 and the reference CPU. Other GPU families have not been measured yet.</p></li>
+      <li class="rv d1"><h3><i></i>No outside audit</h3><p>The code is checked by 17 independent tests and fuzzers, and by our own security review. No third party has audited it.</p></li>
+      <li class="rv"><h3><i></i>Prompts are public</h3><p>A job's input is in a transaction, like every job on the chain. Private inputs are out of scope for now.</p></li>
+      <li class="rv d1"><h3><i></i>1,024 tokens</h3><p>Prompt and answer together must fit in 1,024 tokens. Longer contexts need a cache that the protocol does not have yet.</p></li>
+      <li class="rv"><h3><i></i>Exact is not the same as right</h3><p>The chain proves that a model ran as written, not that its answer is true. A model can still be wrong; we quantify how far our integer copies drift from the originals.</p></li>
+      <li class="rv d1"><h3><i></i>Numbers are placeholders</h3><p>Prices, deposits and windows are testnet values. They will be tuned from what the network measures.</p></li>
+    </ul>
+  </div>
+</section>
+
+<!-- ============================================================ TIMELINE + FAQ -->
+<section class="sec light" id="faq">
+  <div class="wrap">
+    <div class="head center rv">
+      <p class="eyebrow">Roadmap</p>
+      <h2 class="big">Where this fits.</h2>
+    </div>
+    <ol class="line-t rv">
+      <li><span class="w">Done</span><h3>Closed testnet</h3><p>Chain, compute market and small verified models, measured on rented GPUs.</p></li>
+      <li><span class="w">23 Oct – 20 Nov 2026</span><h3>Testnet 1</h3><p>The first public testnet: 1,053 miners, a faucet, an explorer, pools.</p></li>
+      <li class="now"><span class="w">12 Jan 2027 · 14:00 UTC</span><h3>Testnet 2</h3><p>Two weeks, until 26 January. Large models, verified by blind re-execution. A new genesis.</p></li>
+      <li><span class="w">Planned</span><h3>Testnets 3 to 5</h3><p>Open model registration, an outside audit, then the mainnet candidate.</p></li>
+    </ol>
+
+    <div class="head center rv mtx">
+      <p class="eyebrow">FAQ</p>
+      <h2 class="big">Straight <span class="serif">answers.</span></h2>
+    </div>
+    <div class="faq rv">
+      <details><summary>When does it start, and how long does it last?</summary><div class="a"><p>Tuesday 12 January 2027 at 14:00 UTC, for two weeks, until Tuesday 26 January 2027. The start is 15:00 in Paris and Berlin, 09:00 in New York, 06:00 in Los Angeles, 19:30 in Mumbai, 22:00 in Singapore and Beijing, and 23:00 in Tokyo and Seoul.</p></div></details>
+      <details><summary>Does "proven" mean the answer is true?</summary><div class="a"><p>No. It means the answer is exactly what the model computes for that input, and that nobody was able to cheat on it. Whether the model is right is a separate question, the same as anywhere else. For the prover model there is a nice separation: Lean checks the proof, Vearl checks the model.</p></div></details>
+      <details><summary>Why two executors, and what if both lie?</summary><div class="a"><p>They are drawn blind, weighted by deposit, so an attacker holding a tenth of the deposits fills both seats one time in a hundred. And even then, any miner that holds the model can recompute the job during the five-minute window and challenge it. Jobs of high value use three executors.</p></div></details>
+      <details><summary>What changes from Testnet 1?</summary><div class="a"><p>Testnet 2 starts from a new genesis. It adds large models verified by re-execution, a GPU path for executors, a chain identifier in every signed transaction (so a transaction can never be replayed on another network), and a full round of security fixes found by a code and protocol audit.</p></div></details>
+      <details><summary>Do I need a GPU?</summary><div class="a"><p>Yes. Vearl is built for NVIDIA GPUs, for mining and for running models. A CPU computes exactly the same bits, which is what lets anyone check a result, but it is the wrong tool: on four cores a step takes about 18 times longer than on one A10, a long context needs around 24 GB of memory, and every job has a deadline. Clients and watchers of small jobs can do without a GPU.</p></div></details>
+      <details><summary>Who owns the models?</summary><div class="a"><p>Qwen3-Embedding-4B and Qwen3-4B belong to the Qwen team and are released under Apache-2.0, as is Pythagoras-Prover-4B. ESMC-6B comes from Biohub; its authors have confirmed that it may run on the testnet, under their acceptable-use policy. Vearl runs integer-quantized copies and credits the originals.</p></div></details>
+      <details><summary>Are testnet tokens worth anything?</summary><div class="a"><p>No. Testnet tokens exist only for testing and are not for sale. The team commits 7 % of the maximum mainnet supply to the contributors of five public testnets, and the share grows with each one: this one is 1.05 %, against 0.7 % for Testnet 1. The rules are published with the launch announcement.</p></div></details>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ CLOSING -->
+<section class="sec closing">
+  <div class="wrap">
+    <p class="eyebrow rv">Testnet 2</p>
+    <h2 class="big rv d1">Don't trust it.<br><span class="serif grad">Verify it.</span></h2>
+    <div class="ctas rv d2">
+      <a class="btn fill" href="/protocol/">Read the protocol</a>
+      <a class="btn line" href="/models/">See the four models</a>
+      <a class="btn line" href="https://discord.com/invite/8UxEtX9mE4" target="_blank" rel="noopener">Join the Discord</a>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer class="footer">
+  <div class="wrap">
+    <div class="cols">
+      <div><a class="brand" href="/"><img src="/mark.svg" alt="" width="22" height="22">vearl</a><p>Proof of Useful Work · Verified Compute</p></div>
+      <div><h4>Testnet 2</h4><ul><li><a href="/models/">The four models</a></li><li><a href="/protocol/">Protocol</a></li><li><a href="/whitepaper/">Whitepaper</a></li><li><a href="#run">Run a node</a></li><li><a href="#faq">FAQ</a></li></ul></div>
+      <div><h4>Vearl</h4><ul><li><a href="https://vearl.org/" target="_blank" rel="noopener">Testnet 1 site</a></li><li><a href="https://vearl.org/team/" target="_blank" rel="noopener">Team</a></li><li><a href="https://github.com/vearl-verified-compute/vearl" target="_blank" rel="noopener">GitHub</a></li></ul></div>
+      <div><h4>Community</h4><ul><li><a href="https://discord.com/invite/8UxEtX9mE4" target="_blank" rel="noopener">Discord</a></li><li><a href="https://x.com/vearl_org" target="_blank" rel="noopener">X</a></li><li><span class="mail" data-u="contact" data-d="vearl.org">contact [at] vearl.org</span></li></ul></div>
+    </div>
+    <p class="legal">© 2026 Vearl · Founder: Clovis Anicet. Testnet software. Testnet tokens have no value and are not for sale. The code has not been audited by a third party. Nothing on this site is investment advice. Models belong to their authors; Vearl runs integer-quantized copies.</p>
+  </div>
+</footer>
+
+<script src="/assets/t2.js" defer></script>
+<script src="/assets/art.js" defer></script>
+<script src="/assets/story.js" defer></script>
+</body>
+</html>

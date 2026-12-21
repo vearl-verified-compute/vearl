@@ -342,16 +342,17 @@ html:has(dialog.film[open]) { overflow: hidden; }
 @media (max-width: 900px) { .stats { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 420px) { .stats { grid-template-columns: 1fr; } }
 .road { display: grid; grid-template-columns: repeat(4, 1fr); gap: 28px; position: relative; list-style: none; }
-.road::before { content: ""; position: absolute; left: 0; right: 0; top: 7px; height: 1px; background: var(--line-2); }
 .road li { position: relative; padding-top: 38px; }
-.road li::before { content: ""; position: absolute; top: 0; left: 0; width: 15px; height: 15px; border-radius: 50%; background: var(--bg); border: 1px solid var(--line-2); }
+.road li::after { content: ""; position: absolute; top: 7px; left: 0; right: -28px; height: 1px; background: var(--line-2); }
+.road li:nth-child(4n)::after, .road li:last-child::after { right: 0; }
+.road li::before { z-index: 1; content: ""; position: absolute; top: 0; left: 0; width: 15px; height: 15px; border-radius: 50%; background: var(--bg); border: 1px solid var(--line-2); }
 .road li.done::before { background: var(--accent); border-color: var(--accent); box-shadow: 0 0 16px rgba(159, 240, 226, .45); }
 .road li.now::before { border-color: var(--warn); box-shadow: 0 0 0 5px rgba(240, 198, 116, .12); }
 .road .when { font: 500 11px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--dim); }
 .road li.done .when { color: var(--accent); } .road li.now .when { color: var(--warn); }
 .road h3 { font-size: 18px; font-weight: 600; letter-spacing: -.01em; margin: 8px 0 6px; }
 .road p { color: var(--mute); font-size: 15px; }
-@media (max-width: 900px) { .road { grid-template-columns: 1fr 1fr; row-gap: 44px; } .road::before { display: none; } }
+@media (max-width: 900px) { .road { grid-template-columns: 1fr 1fr; row-gap: 44px; } .road li::after { display: none; } }
 @media (max-width: 480px) { .road { grid-template-columns: 1fr; } }
 
 /* ------------------------------------------------------------------ 06 FAQ */

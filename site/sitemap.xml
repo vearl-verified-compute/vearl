@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url><loc>https://vearl.org/</loc></url>
-  <url><loc>https://vearl.org/whitepaper</loc></url>
-  <url><loc>https://vearl.org/explorer/</loc></url>
-  <url><loc>https://vearl.org/compute/</loc></url>
-  <url><loc>https://vearl.org/credits</loc></url>
-  <url><loc>https://vearl.org/participate/</loc></url>
-  <url><loc>https://vearl.org/team/</loc></url>
+  <url><loc>https://vearl.org/</loc><lastmod>2026-10-26</lastmod></url>
+  <url><loc>https://vearl.org/whitepaper</loc><lastmod>2026-10-26</lastmod></url>
+  <url><loc>https://vearl.org/participate/</loc><lastmod>2026-10-26</lastmod></url>
+  <url><loc>https://vearl.org/leaderboard/</loc><lastmod>2026-10-26</lastmod></url>
+  <url><loc>https://vearl.org/compute/</loc><lastmod>2026-10-26</lastmod></url>
+  <url><loc>https://vearl.org/explorer/</loc><lastmod>2026-10-26</lastmod></url>
+  <url><loc>https://vearl.org/faucet/</loc><lastmod>2026-10-26</lastmod></url>
+  <url><loc>https://vearl.org/team/</loc><lastmod>2026-10-26</lastmod></url>
+  <url><loc>https://vearl.org/credits</loc><lastmod>2026-10-26</lastmod></url>
 </urlset>

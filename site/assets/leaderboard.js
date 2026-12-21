@@ -23,7 +23,7 @@
     var box = $('summary');
     box.textContent = '';
     var rows = [
-      ['Blocks counted', num(d.totals.blocks)],
+      ['Blocks on chain', d.totals.chain_blocks != null ? num(d.totals.chain_blocks) + ' (' + num(d.totals.blocks) + ' solo, ' + num(d.totals.pool_blocks) + ' through pools)' : num(d.totals.blocks)],
       ['Miners', num(d.totals.miners)],
       ['Eligible so far', num(d.totals.eligible)],
       ['Last block', when(d.totals.last_block_time)],

@@ -272,6 +272,15 @@ a.lnk.plain { border-bottom: 0; }
 .muted-note { padding: 18px 20px; color: var(--mute); font-size: 14px; }
 .today-note { font: 500 11px var(--mono); letter-spacing: .06em; color: var(--dim); margin-top: 6px; }
 .chart-sep { height: 18px; }
+.hit { fill: transparent; cursor: crosshair; }
+.hov { opacity: 1 !important; filter: brightness(1.18); }
+.mk { display: none; pointer-events: none; } .mk.on { display: inline; }
+.mk-line { stroke: var(--mute); stroke-width: 1; stroke-dasharray: 3 3; }
+.mk-dot { fill: var(--bg); stroke: var(--accent); stroke-width: 2; }
+.dn-seg { cursor: default; transition: stroke-width .15s; } .dn-seg:hover { stroke-width: 27; }
+.x-tip { position: fixed; z-index: 90; left: 0; top: 0; max-width: 340px; padding: 8px 12px; background: var(--bg-2); border: 1px solid var(--line-2); box-shadow: 0 8px 28px rgba(0, 0, 0, .45); font: 500 12px var(--mono); letter-spacing: .02em; color: var(--ink); line-height: 1.45; overflow-wrap: anywhere; pointer-events: none; opacity: 0; transition: opacity .12s; }
+.x-tip.on { opacity: 1; }
+.x-tip b { display: block; margin-bottom: 2px; font: 500 10.5px var(--mono); letter-spacing: .1em; color: var(--dim); }
 .xtable.compact td a.lnk { white-space: nowrap; }
 @media (max-width: 600px) { .ax-t { font-size: 13px; } .ax-l { font-size: 12px; } }
 
@@ -280,3 +289,6 @@ a.lnk.plain { border-bottom: 0; }
 .cd > div { min-width: 104px; padding: 16px 18px; border: 1px solid var(--line-2); background: var(--bg-2); }
 .cd b { display: block; font: 500 38px var(--mono); letter-spacing: -.02em; color: var(--ink); }
 .cd span { font: 500 10.5px var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--dim); }
+
+/* heading for crawlers and screen readers (the visible title is drawn by the script) */
+.vh { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0; }

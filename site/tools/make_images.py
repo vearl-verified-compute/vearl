@@ -110,7 +110,7 @@ def og(path):
     d.text((74, 452), "GPU miners run real AI models for clients.\nEvery answer is verified before anyone is paid.",
            font=font("instrument-sans-normal-400.ttf", 25), fill=(170, 176, 188), spacing=10)
     d.line([(74, 548), (W - 74, 548)], fill=(29, 34, 44), width=1)
-    d.text((74, 566), "CLOSED TESTNET  ·  PUBLIC 23 OCTOBER 2026  ·  RUST + CUDA", font=font("ibm-plex-mono-normal-400.ttf", 16), fill=(110, 118, 132))
+    d.text((74, 566), "PUBLIC TESTNET  ·  LIVE SINCE 23 OCTOBER 2026  ·  RUST + CUDA", font=font("ibm-plex-mono-normal-400.ttf", 16), fill=(110, 118, 132))
     img.convert("RGB").save(path, optimize=True)
 
 

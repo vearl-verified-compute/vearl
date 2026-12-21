@@ -239,6 +239,38 @@
   }
 
   /* ------------------------------------------------------------------ charts (inline SVG, no styles attributes) */
+  /* hover values: one tooltip for all the charts. It is moved with style properties (the CSP forbids style attributes, not these) */
+  var tipEl = null;
+  function tipShow(ev, text) {
+    if (!tipEl) { tipEl = h('div', { class: 'x-tip', role: 'tooltip' }); document.body.appendChild(tipEl); }
+    var m = /^(.{1,70}?): (.+)$/.exec(text);
+    tipEl.replaceChildren.apply(tipEl, m ? [h('b', { text: m[1] }), document.createTextNode(m[2])] : [document.createTextNode(text)]);
+    tipEl.classList.add('on');
+    var w = tipEl.offsetWidth, ht = tipEl.offsetHeight, x = ev.clientX + 14, y = ev.clientY - ht - 12;
+    if (x + w > window.innerWidth - 8) x = Math.max(8, ev.clientX - w - 14);
+    if (y < 8) y = ev.clientY + 18;
+    tipEl.style.left = Math.round(x) + 'px';
+    tipEl.style.top = Math.round(y) + 'px';
+  }
+  /* the page refreshes itself at every new block and would delete the chart under the pointer: while a value is shown, the refresh waits for the pointer to leave */
+  var refreshLater = false;
+  function tipHide() {
+    if (tipEl) tipEl.classList.remove('on');
+    if (refreshLater) { refreshLater = false; setTimeout(function () { if (S.refresh) S.refresh(); }, 150); }
+  }
+  document.addEventListener('pointerdown', function (e) { if (!e.target.closest || !e.target.closest('.hit, .dn-seg')) tipHide(); });
+  function exact(v) { return Number(v).toLocaleString('en-US', { maximumFractionDigits: 3 }); }
+  /* an invisible column over each value: the whole column answers to the pointer, however thin its bar */
+  function hitLayer(svg, cols, y, height, textAt, hot) {
+    cols.forEach(function (c, i) {
+      var r = sv('rect', { x: c.x, y: y, width: Math.max(c.w, 1), height: height, class: 'hit' });
+      function show(ev) { tipShow(ev, textAt(i)); }
+      r.addEventListener('pointerenter', function (ev) { hot(i, true); show(ev); });
+      r.addEventListener('pointermove', show);
+      r.addEventListener('pointerleave', function (ev) { hot(i, false); if (ev.pointerType !== 'touch') tipHide(); });
+      svg.appendChild(r);
+    });
+  }
   function barChart(values, o) {
     o = o || {};
     var W = 600, H = 150, L = 40, T = 8, B = 18, n = values.length;
@@ -251,12 +283,13 @@
       svg.appendChild(sv('line', { x1: L, x2: W, y1: y, y2: y, class: 'ax' }));
       svg.appendChild(sv('text', { x: L - 6, y: y + 3, 'text-anchor': 'end', class: 'ax-t' }, (o.fmt || String)(Math.round(max * f * 10) / 10)));
     });
-    var bw = (W - L) / Math.max(n, 1);
+    var bw = (W - L) / Math.max(n, 1), bars = [], cols = [];
     values.forEach(function (v, i) {
       var bh = Math.max(1, (H - T - B) * (v / max));
       var r = sv('rect', { x: L + i * bw + 1, y: H - B - bh, width: Math.max(bw - 2, 1), height: bh, class: (o.cls || 'bar-a') + (o.partialLast && i === n - 1 ? ' bar-today' : '') });
-      r.appendChild(sv('title', null, (o.titles && o.titles[i]) || String(v)));
       svg.appendChild(r);
+      bars.push(r);
+      cols.push({ x: L + i * bw, w: bw });
       if (o.labels && o.labels[i] != null) svg.appendChild(sv('text', { x: L + i * bw + bw / 2, y: H - 5, class: 'ax-l' }, o.labels[i]));
     });
     if (o.ref) {
@@ -267,6 +300,7 @@
       svg.appendChild(sv('text', { x: L, y: H - 3, class: 'ax-t' }, o.x0));
       svg.appendChild(sv('text', { x: W, y: H - 3, 'text-anchor': 'end', class: 'ax-t' }, o.x1));
     }
+    hitLayer(svg, cols, T, H - T, function (i) { return (o.titles && o.titles[i]) || exact(values[i]); }, function (i, on) { bars[i].classList.toggle('hov', on); });
     return svg;
   }
   function lineChart(values, o) {
@@ -282,8 +316,9 @@
       svg.appendChild(sv('line', { x1: L, x2: W, y1: y, y2: y, class: 'ax' }));
       svg.appendChild(sv('text', { x: L - 6, y: y + 3, 'text-anchor': 'end', class: 'ax-t' }, (o.fmt || String)(max * f)));
     });
+    var pts = [];
     if (n > 1) {
-      var pts = values.map(function (v, i) { return [L + (W - L) * i / (n - 1), H - B - (H - T - B) * ((v - min) / (max - min))]; });
+      pts = values.map(function (v, i) { return [L + (W - L) * i / (n - 1), H - B - (H - T - B) * ((v - min) / (max - min))]; });
       var d = pts.map(function (p, i) { return (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1); }).join(' ');
       svg.appendChild(sv('path', { d: d + ' L' + W + ' ' + (H - B) + ' L' + L + ' ' + (H - B) + ' Z', class: 'area-a' }));
       svg.appendChild(sv('path', { d: d, class: 'line-a' }));
@@ -291,6 +326,21 @@
     if (o.x0 != null) {
       svg.appendChild(sv('text', { x: L, y: H - 3, class: 'ax-t' }, o.x0));
       svg.appendChild(sv('text', { x: W, y: H - 3, 'text-anchor': 'end', class: 'ax-t' }, o.x1));
+    }
+    if (n > 1) {
+      var guide = sv('line', { x1: 0, x2: 0, y1: T, y2: H - B, class: 'mk mk-line' }), dot = sv('circle', { cx: 0, cy: 0, r: 3.5, class: 'mk mk-dot' });
+      svg.appendChild(guide);
+      svg.appendChild(dot);
+      var half = (W - L) / (n - 1) / 2;
+      var cols = pts.map(function (p) { var x0 = Math.max(L, p[0] - half); return { x: x0, w: Math.min(W, p[0] + half) - x0 }; });
+      hitLayer(svg, cols, T, H - T, function (i) { return (o.titles && o.titles[i]) || exact(values[i]); }, function (i, on) {
+        if (on) {
+          guide.setAttribute('x1', pts[i][0].toFixed(1)); guide.setAttribute('x2', pts[i][0].toFixed(1));
+          dot.setAttribute('cx', pts[i][0].toFixed(1)); dot.setAttribute('cy', pts[i][1].toFixed(1));
+        }
+        guide.classList.toggle('on', on);
+        dot.classList.toggle('on', on);
+      });
     }
     return svg;
   }
@@ -305,20 +355,22 @@
       svg.appendChild(sv('line', { x1: L, x2: W, y1: y, y2: y, class: 'ax' }));
       svg.appendChild(sv('text', { x: L - 6, y: y + 3, 'text-anchor': 'end', class: 'ax-t' }, (o.fmt || String)(Math.round(max * f * 10) / 10)));
     });
-    var gw = (W - L) / Math.max(n, 1), bw = Math.max((gw - 3) / 2, 1);
+    var gw = (W - L) / Math.max(n, 1), bw = Math.max((gw - 3) / 2, 1), bars = a.map(function () { return []; }), cols = [];
     [a, b].forEach(function (vals, k) {
       vals.forEach(function (v, i) {
         var bh = v > 0 ? Math.max(1, (H - T - B) * (v / max)) : 0;
         if (!bh) return;
         var r = sv('rect', { x: L + i * gw + 1 + k * bw, y: H - B - bh, width: bw, height: bh, class: k ? 'bar-b' : 'bar-a' });
-        r.appendChild(sv('title', null, (o.titles && o.titles[i]) || String(v)));
         svg.appendChild(r);
+        bars[i].push(r);
       });
     });
+    for (var i = 0; i < n; i++) cols.push({ x: L + i * gw, w: gw });
     if (o.x0 != null) {
       svg.appendChild(sv('text', { x: L, y: H - 3, class: 'ax-t' }, o.x0));
       svg.appendChild(sv('text', { x: W, y: H - 3, 'text-anchor': 'end', class: 'ax-t' }, o.x1));
     }
+    hitLayer(svg, cols, T, H - T, function (i) { return (o.titles && o.titles[i]) || exact(a[i]) + ' / ' + exact(b[i]); }, function (i, on) { bars[i].forEach(function (r) { r.classList.toggle('hov', on); }); });
     return svg;
   }
   function donut(segs, centre, sub) {
@@ -327,7 +379,12 @@
     svg.appendChild(sv('circle', { cx: 90, cy: 90, r: R, class: 'dn-bg' }));
     segs.forEach(function (s, i) {
       var len = C * s.value / total;
-      svg.appendChild(sv('circle', { cx: 90, cy: 90, r: R, class: 'dn-seg dn-' + (i % 7), 'stroke-dasharray': len.toFixed(2) + ' ' + (C - len).toFixed(2), 'stroke-dashoffset': (-off).toFixed(2), transform: 'rotate(-90 90 90)' }));
+      var seg = sv('circle', { cx: 90, cy: 90, r: R, class: 'dn-seg dn-' + (i % 7), 'stroke-dasharray': len.toFixed(2) + ' ' + (C - len).toFixed(2), 'stroke-dashoffset': (-off).toFixed(2), transform: 'rotate(-90 90 90)' });
+      var tipText = (s.tip || s.label || 'Miner') + ': ' + exact(s.value) + ' ' + (s.unit || 'blocks') + ' · ' + (100 * s.value / total).toFixed(2) + ' %';
+      seg.addEventListener('pointerenter', function (ev) { tipShow(ev, tipText); });
+      seg.addEventListener('pointermove', function (ev) { tipShow(ev, tipText); });
+      seg.addEventListener('pointerleave', function (ev) { if (ev.pointerType !== 'touch') tipHide(); });
+      svg.appendChild(seg);
       off += len;
     });
     svg.appendChild(sv('text', { x: 90, y: 92, class: 'dn-c' }, centre));
@@ -407,7 +464,7 @@
       var cw = h('div', { class: 'x-grid three' });
       cw.appendChild(panel('Block time (s)', h('div', { class: 'chart' }, dtv.length ? barChart(dtv, { ref: BLOCK_TARGET_S, titles: dtt, label: 'Seconds between blocks', fmt: function (v) { return String(Math.round(v)); }, x0: dtv.length ? '#' + ch.heights[ch.heights.length - dtv.length] : '', x1: '#' + ch.heights[ch.heights.length - 1] }) : emptyChart(), h('div', { class: 'legend' }, h('span', { text: 'dashed line: ' + BLOCK_TARGET_S + ' s target' })))));
       var rv = ss.rates.slice(-80);
-      cw.appendChild(panel('Network rate (tickets/s)', h('div', { class: 'chart' }, rv.length > 1 ? lineChart(rv, { label: 'Lottery tickets per second', fmt: function (v) { return si(v, ''); }, x0: '#' + ch.heights[ch.heights.length - rv.length], x1: '#' + ch.heights[ch.heights.length - 1] }) : emptyChart(), h('div', { class: 'legend' }, h('span', { text: 'expected tickets per block ÷ block time' })))));
+      cw.appendChild(panel('Network rate (tickets/s)', h('div', { class: 'chart' }, rv.length > 1 ? lineChart(rv, { label: 'Lottery tickets per second', fmt: function (v) { return si(v, ''); }, titles: rv.map(function (v, i) { return '#' + ch.heights[ch.heights.length - rv.length + i] + ': ' + exact(Math.round(v * 100) / 100) + ' tickets/s (block time ' + ss.dts[ss.dts.length - rv.length + i] + ' s)'; }), x0: '#' + ch.heights[ch.heights.length - rv.length], x1: '#' + ch.heights[ch.heights.length - 1] }) : emptyChart(), h('div', { class: 'legend' }, h('span', { text: 'expected tickets per block ÷ block time' })))));
       var tx = ch.txs.slice(-80), txt = ch.heights.slice(-80).map(function (x, i) { return '#' + x + ': ' + tx[i] + ' tx'; });
       cw.appendChild(panel('Transactions per block', h('div', { class: 'chart' }, tx.length ? barChart(tx, { cls: 'bar-l', min: 4, titles: txt, label: 'Transactions per block', fmt: function (v) { return String(Math.round(v)); }, x0: '#' + ch.heights[ch.heights.length - tx.length], x1: '#' + ch.heights[ch.heights.length - 1] }) : emptyChart(), h('div', { class: 'legend' }, h('span', { text: 'last ' + tx.length + ' blocks' })))));
       wrap.appendChild(cw);
@@ -560,7 +617,7 @@
   }
   function minerSegments(mi) {
     var top = mi.miners.slice(0, 5), rest = mi.blocks - top.reduce(function (s, m) { return s + m.blocks; }, 0);
-    var segs = top.map(function (m) { return { value: m.blocks, node: a('#/address/' + m.address, short(m.address, 8, 4), 'lnk mono', m.address) }; });
+    var segs = top.map(function (m) { return { value: m.blocks, tip: m.address, node: a('#/address/' + m.address, short(m.address, 8, 4), 'lnk mono', m.address) }; });
     if (rest > 0) segs.push({ value: rest, label: 'Others' });
     return segs;
   }
@@ -624,7 +681,7 @@
           function ch1(title, vals, o, note) {
             o = o || {};
             o.partialLast = true; o.x0 = x0; o.x1 = x1; o.label = title;
-            o.titles = rows.map(function (d, i) { return d.day + ': ' + (o.fmtT ? o.fmtT(vals[i]) : vals[i]); });
+            o.titles = rows.map(function (d, i) { return d.day + ': ' + (o.fmtT ? o.fmtT(vals[i]) : num(vals[i])); });
             return panel(title, h('div', { class: 'chart' }, barChart(vals, o), h('div', { class: 'legend' }, h('span', { text: note || 'UTC days · the faded bar is the day in progress' }))));
           }
           var cw = h('div', { class: 'x-grid two' });
@@ -634,7 +691,7 @@
           var cw2 = h('div', { class: 'x-grid two' });
           cw2.appendChild(ch1('Transactions per day', rows.map(function (d) { return d.txs; }), { cls: 'bar-w', fmt: function (v) { return num(Math.round(v)); }, min: 5 }));
           var share = rows.map(function (d) { return d.blocks ? Math.round(1000 * d.paid_blocks / d.blocks) / 10 : 0; });
-          cw2.appendChild(panel('Paid-work share per day', h('div', { class: 'chart' }, share.length > 1 ? lineChart(share, { label: 'Share of blocks that carried paid work', fmt: function (v) { return Math.round(v) + '%'; }, x0: x0, x1: x1 }) : h('p', { class: 'mute', text: 'Needs two days of blocks.' }), h('div', { class: 'legend' }, h('span', { text: 'blocks that mined a client job ÷ all blocks' })))));
+          cw2.appendChild(panel('Paid-work share per day', h('div', { class: 'chart' }, share.length > 1 ? lineChart(share, { label: 'Share of blocks that carried paid work', fmt: function (v) { return Math.round(v) + '%'; }, titles: rows.map(function (d, i) { return d.day + ': ' + share[i] + ' % of the blocks carried paid work (' + num(d.paid_blocks) + ' of ' + num(d.blocks) + ')'; }), x0: x0, x1: x1 }) : h('p', { class: 'mute', text: 'Needs two days of blocks.' }), h('div', { class: 'legend' }, h('span', { text: 'blocks that mined a client job ÷ all blocks' })))));
           wrap.appendChild(cw2);
           var cw3 = h('div', { class: 'x-grid two' });
           cw3.appendChild(panel('Jobs per day', h('div', { class: 'chart' }, groupChart(rows.map(function (d) { return d.jobs_submitted; }), rows.map(function (d) { return d.jobs_closed; }), { label: 'Jobs submitted and closed per day', min: 3, fmt: function (v) { return String(Math.round(v)); }, x0: x0, x1: x1, titles: rows.map(function (d) { return d.day + ': ' + d.jobs_submitted + ' submitted, ' + d.jobs_closed + ' closed' + (d.fraud_proofs ? ', ' + d.fraud_proofs + ' fraud proofs' : ''); }) }),
@@ -653,7 +710,7 @@
             { k: 'Block rewards', cell: function (d) { return amt(d.base_rewards) + ' VRL'; }, cls: 'num m' }
           ];
           wrap.appendChild(h('div', { class: 'x-grid' }, panel('Day by day', table(cols, dl.days), null, true)));
-          if (many) wrap.appendChild(h('p', { class: 'sub-note', text: 'Charts show every day of the range; hover a bar for its value.' }));
+          if (many) wrap.appendChild(h('p', { class: 'sub-note', text: 'Charts show every day of the range; hover a bar for its exact value.' }));
         }
       }
       // from the latest blocks: block-time distribution, so a healthy difficulty adjustment is visible
@@ -1075,6 +1132,7 @@
   }
   var navSeq = 0;
   function route(soft) {
+    if (soft && tipEl && tipEl.classList.contains('on')) { refreshLater = true; return Promise.resolve(); }
     var my = ++navSeq;
     var p = parseHash(), s0 = p.seg[0] || '', page;
     if (!soft) S.refresh = null;

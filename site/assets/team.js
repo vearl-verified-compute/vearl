@@ -7,7 +7,7 @@
       id: 'clovis-anicet',
       name: 'Clovis Anicet',
       role: 'Founder',
-      photo: '/assets/team/clovis-anicet.jpg',
+      photo: '/assets/team/clovis-anicet-2.jpg',
       short: 'Marketing, communication and partnerships.',
       about: [
         'Founder of Vearl. Born in Guadeloupe, started building video games at 16 after leaving school, and learned it all alone.',
@@ -28,7 +28,75 @@
         { to: 1800, kind: 'rank', label: 'Creator rank' }
       ],
       statsNote: 'Fortnite maps, as shown on the creator profile on fortnite.gg on 16 October 2026. 27.6 million minutes is about 52 years of total play time.',
-      links: [{ label: 'Fortnite creator profile', href: 'https://fortnite.gg/creator/creativehe' }]
+      links: [{ label: 'Fortnite creator profile', href: 'https://fortnite.gg/creator/creativehe' }, { label: 'Instagram profile', href: 'https://www.instagram.com/clovis.anc' }]
+    },
+    {
+      id: 'louca-caballero',
+      name: 'Louca Caballero',
+      role: 'Software Engineer · Moderator',
+      photo: '/assets/team/louca-caballero.jpg',
+      short: 'Software engineering and Discord moderation.',
+      about: [
+        'Software Engineer at Vearl and moderator of the community on Discord. French-Spanish, 18. Holds an aeronautical license and aspires to become an airline pilot.',
+        'Currently studying for a baccalaureate in cybersecurity, computing and electronics.',
+        'At Vearl: helps the founder write the code of the project, and looks after the Discord community: welcoming new members, answering questions and keeping it friendly and free of spam.'
+      ],
+      facts: [
+        ['Origin', 'French-Spanish'],
+        ['Age', '18'],
+        ['Background', 'Aeronautical license earned; baccalaureate in cybersecurity, computing and electronics'],
+        ['Goal', 'Become an airline pilot'],
+        ['At Vearl', 'Software engineering, Discord moderation']
+      ],
+      tags: ['Software Engineer', 'Moderator', 'Aeronautical license', 'Airline pilot', 'Cybersecurity'],
+      links: [
+        { label: 'Instagram profile', href: 'https://www.instagram.com/louca_lrn/' }
+      ]
+    },
+    {
+      id: 'alif-mollah',
+      name: 'Alif Mollah',
+      role: 'Moderator',
+      photo: '/assets/team/alif-mollah.jpg',
+      short: 'Community moderation on Discord.',
+      about: [
+        'Moderator of the Vearl community on Discord. Based in Bangladesh.',
+        'Experience in community management and digital marketing on Telegram and Discord.',
+        'At Vearl: welcoming new members, answering questions and keeping the community friendly and free of spam.'
+      ],
+      facts: [
+        ['Origin', 'Bangladesh'],
+        ['Age', '20'],
+        ['Background', 'Community management, digital marketing'],
+        ['At Vearl', 'Discord moderation']
+      ],
+      tags: ['Moderator', 'Bangladesh', 'Community'],
+      links: [
+        { label: 'X profile', href: 'https://x.com/alif_v4' },
+        { label: 'Instagram profile', href: 'https://www.instagram.com/still_alif_/' }
+      ]
+    },
+    {
+      id: 'anugwo-austin',
+      name: 'Anugwo Austin',
+      role: 'Moderator',
+      photo: '/assets/team/anugwo-austin.jpg',
+      short: 'Community moderation on Discord.',
+      about: [
+        'Moderator of the Vearl community on Discord. Based in Nigeria.',
+        'Experienced community moderator, currently learning software development. Has moderated the communities of DePIN projects, among them DePHY Network, Scannit Network and HEALE Network.',
+        'At Vearl: welcoming new members, answering questions and keeping the community friendly and free of spam.'
+      ],
+      facts: [
+        ['Origin', 'Nigeria'],
+        ['Age', '22'],
+        ['Background', 'Community moderation for DePIN projects (DePHY Network, Scannit Network, HEALE Network); learning software development'],
+        ['At Vearl', 'Discord moderation']
+      ],
+      tags: ['Moderator', 'Nigeria', 'DePIN', 'Community'],
+      links: [
+        { label: 'LinkedIn profile', href: 'https://www.linkedin.com/in/anugwo-austin-164368295' }
+      ]
     }
   ];
 

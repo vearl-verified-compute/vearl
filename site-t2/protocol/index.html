@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The protocol · Vearl Testnet 2</title>
+<meta name="description" content="How Vearl Testnet 2 proves large AI model answers: blind re-execution, commit and reveal, a 17-round dispute that ends in one recomputed cell, and the money rules.">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="/fonts/instrument-sans-normal-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/fonts/fonts.css">
+<link rel="stylesheet" href="/assets/t2.css">
+</head>
+<body class="has-banner no-js">
+<a class="skip" href="#main">Skip to content</a>
+<div class="banner" id="preview-note"><i></i>Private preview · Testnet 2 · not public, not indexed</div>
+
+<header class="nav" id="nav">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="Vearl Testnet 2, home"><img src="/mark.svg" alt="" width="22" height="22">vearl<span class="t2">Testnet 2</span></a>
+    <ul id="menu">
+      <li><a href="/#models">The four</a></li>
+      <li><a href="/#proof">How it is proven</a></li>
+      <li><a href="/models/">Models</a></li>
+      <li><a href="/protocol/" class="on">Protocol</a></li>
+      <li><a href="/whitepaper/">Whitepaper</a></li>
+      <li><a href="/#run">Run a node</a></li>
+      <li><a href="/#faq">FAQ</a></li>
+    </ul>
+    <a class="pill" href="https://discord.com/invite/8UxEtX9mE4" target="_blank" rel="noopener">Discord</a>
+    <button class="burger" id="burger" aria-label="Open the menu" aria-expanded="false" aria-controls="menu"><span></span><span></span></button>
+  </div>
+</header>
+
+<main id="main">
+
+<section class="mhero">
+  <div class="wrap">
+    <p class="eyebrow rv">The protocol</p>
+    <h1 class="lines rv d1"><span class="ln"><span>Proof without</span></span><span class="ln"><span class="grad">re-running the model.</span></span></h1>
+    <p class="lede rv d2">How a chain can be sure that a four-billion-parameter model gave the right answer, when the chain itself can only afford to recompute a single number.</p>
+  </div>
+</section>
+
+<div class="wrap">
+<div class="doc">
+
+<aside class="toc" aria-label="Contents">
+  <h4>Contents</h4>
+  <ol>
+    <li><a href="#idea" data-t="idea">The idea</a></li>
+    <li><a href="#objects" data-t="objects">What a job is made of</a></li>
+    <li><a href="#life" data-t="life">The life of a job</a></li>
+    <li><a href="#dispute" data-t="dispute">When two executors disagree</a></li>
+    <li><a href="#public" data-t="public">Anyone can challenge</a></li>
+    <li><a href="#money" data-t="money">The money</a></li>
+    <li><a href="#generation" data-t="generation">Writing text</a></li>
+    <li><a href="#attacks" data-t="attacks">Attacks and answers</a></li>
+    <li><a href="#gpu" data-t="gpu">The GPU path</a></li>
+    <li><a href="#chain" data-t="chain">Changes to the chain</a></li>
+    <li><a href="#limits" data-t="limits">Said plainly</a></li>
+  </ol>
+</aside>
+
+<div class="prose">
+
+<section id="idea">
+  <h2>The idea</h2>
+  <p>In Testnet 1, the chain checked every result itself, because the work was small enough to redo. A four-billion-parameter model is not: one answer is hundreds of billions of multiplications. The chain cannot redo that for every job.</p>
+  <p>So Testnet 2 does what a court does. <b>Two or more executors compute the answer independently and in secret.</b> If they agree, the answer stands. If they disagree, the chain does not look at the whole computation. It asks the two sides, round after round, where their results first differ, until the disagreement is one single operation. Then it recomputes <b>that one cell</b> and knows who lied.</p>
+  <div class="callout"><p>This only works because the models run in exact integer arithmetic. Two honest machines, CPU or GPU, produce the same bits. Any difference is a lie or a fault, never rounding.</p></div>
+</section>
+
+<section id="objects">
+  <h2>What a job is made of</h2>
+  <h3>The model</h3>
+  <p>A model is a fixed <b>program</b>: a list of operations (757 for Qwen3-Embedding-4B, 760 for the two 4B text models, 2,081 for ESMC-6B) that read weight matrices. Its identity on the chain is a hash of the program and a Merkle root of its weights, so nobody can swap a weight without changing the id.</p>
+  <h3>The trace</h3>
+  <p>Running the program leaves a <b>trace</b>: the fingerprint of the output of every operation. An executor does not publish the trace. It publishes one hash that commits to all of it.</p>
+  <h3>The job</h3>
+  <p>A client posts the model id, the input, and an escrow. The escrow is the payment, and it also sets how much the executors have at stake.</p>
+</section>
+
+<section id="life">
+  <h2>The life of a job</h2>
+  <div class="life">
+    <div><div><h4>Create</h4><p>The client posts the job and locks the escrow. The chain refuses a job that pays less than its compute. Ten percent of the escrow is burned at this point.</p></div></div>
+    <div><div><h4>Commit</h4><p>Executors that hold the model and have posted a bond each send a <b>hash</b> of their result. Nobody can see anyone else's answer, so nobody can copy it.</p></div></div>
+    <div><div><h4>Reveal</h4><p>Once enough commitments are in, the executors reveal their results. A reveal that does not match its commitment is rejected.</p></div></div>
+    <div><div><h4>Draw</h4><p>Two blocks after the submission, the chain draws the executors that will count, weighted by their stake. Two by default, three for high-value jobs.</p></div></div>
+    <div><div><h4>Close, then wait</h4><p>If all drawn executors agree, the job closes and a challenge window of about five minutes (30 blocks of 10 seconds) opens.</p></div></div>
+    <div><div><h4>Settle</h4><p>If nobody challenged, the executors are paid and their bonds are released.</p></div></div>
+  </div>
+  <div class="chain-demo">
+    <p class="cap">The transactions of a normal job, in order</p>
+    <p><code>Create</code> → <code>Commit</code> ×2 → <code>Reveal</code> ×2 → <code>Draw</code> → <code>Close</code> → <code>Settle</code></p>
+    <p class="cap">And of a disputed one, between Close and Settle</p>
+    <p><code>Challenge</code> → <code>Move</code> × a few rounds → <code>Settle</code></p>
+  </div>
+</section>
+
+<section id="dispute">
+  <h2>When two executors disagree</h2>
+  <p>The two sides hold the same program and different trace hashes. The chain asks the left half of the trace and the right half of the trace for their hashes. One half matches, the other does not. The chain keeps the half that does not match and asks again.</p>
+  <table class="spec">
+    <tr><th>Rounds 1 to 10</th><td>The program is halved: 757 operations, then about 379, and so on, down to one operation.</td></tr>
+    <tr><th>Rounds 11 to 15</th><td>Inside that operation, the output is split into 20 chunks of 1,024 values, then halved down to one chunk.</td></tr>
+    <tr><th>Round 16</th><td>The honest side opens the chunk: 1,024 values with their proofs.</td></tr>
+    <tr><th>Round 17</th><td>The chain recomputes <b>one cell</b> from its inputs and the weights, and rules.</td></tr>
+  </table>
+  <p>Measured on a real disagreement in Qwen3-Embedding-4B: <b>17 to 18 rounds and about 13 KB of evidence in total</b>, the largest single move being 7 KB. The chain never ran the model.</p>
+  <p>The loser's stake is split: <b>half to the honest executor, half burned</b>. Lying is never profitable, even if the other executor is also dishonest, because the burned half is gone for both.</p>
+</section>
+
+<section id="public">
+  <h2>Anyone can challenge</h2>
+  <p>What if both drawn executors lie in the same way? During the challenge window any node can re-run the job and, if its result differs, open a challenge with its own bond. The dispute then runs exactly as above, with the challenger as the second side.</p>
+  <p>This is why re-execution by a few executors is enough: <b>honesty only needs one honest observer</b>, and watching costs the same as computing.</p>
+</section>
+
+<section id="money">
+  <h2>The money</h2>
+  <table class="spec">
+    <tr><th>Price</th><td>0.001 VRL per billion multiply-adds (GMAC). A short text costs the minimum, a long text more.</td></tr>
+    <tr><th>Burn at creation</th><td>10 % of the escrow.</td></tr>
+    <tr><th>Stake</th><td>Equal to the net escrow, at least 1 VRL. The executors risk what the job is worth.</td></tr>
+    <tr><th>Default bond</th><td>5 VRL, enough for jobs up to about 5.5 VRL.</td></tr>
+    <tr><th>Loser</th><td>Half of the stake to the honest side, half burned.</td></tr>
+  </table>
+  <h3>Floor prices</h3>
+  <p>For two executions (k = 2). The chain refuses a job below these.</p>
+  <table class="spec">
+    <tr><th>Qwen3-Embedding-4B</th><td>1.06 VRL for 8 tokens · 2.48 VRL for 200 tokens</td></tr>
+    <tr><th>Qwen3-4B</th><td>1.06 VRL · 2.48 VRL</td></tr>
+    <tr><th>Pythagoras-Prover-4B</th><td>4.78 VRL for 500 tokens</td></tr>
+    <tr><th>ESMC-6B</th><td>2.28 VRL for 100 residues · 4.88 VRL for 300 residues</td></tr>
+  </table>
+  <p class="cap">Testnet values, to be tuned from measurements. Testnet tokens have no value.</p>
+</section>
+
+<section id="generation">
+  <h2>Writing text</h2>
+  <p>A reply of hundreds of tokens is <b>one job</b>, not hundreds. For every token the executors commit to the sampled choice. The sampling rules (temperature and cut-offs) are part of the job, and the randomness comes from the chain, never from the executor, so every executor makes the same choice.</p>
+  <p>The client can stop at any time. The tokens not generated are <b>refunded</b>. A challenge can target any step, and the bisection works the same way, inside that one step.</p>
+  <p>The maximum context is 1,024 tokens in Testnet 2.</p>
+</section>
+
+<section id="attacks">
+  <h2>Attacks and answers</h2>
+  <table class="atk">
+    <thead><tr><th>Attack</th><th>Why it fails</th></tr></thead>
+    <tbody>
+      <tr><td>Copy the other executor's answer</td><td>Answers are committed as hashes first and revealed after. Nothing to copy.</td></tr>
+      <tr><td>Return a cheap fake answer</td><td>A second executor computes the real one. The dispute ends on one recomputed cell, and the cheater loses its stake.</td></tr>
+      <tr><td>Both executors collude</td><td>Anyone can challenge during the window. One honest observer is enough, and it earns half the colluders' stake.</td></tr>
+      <tr><td>Pick the executors that will agree</td><td>The draw happens two blocks after submission and is weighted by stake, not chosen by the client.</td></tr>
+      <tr><td>Stall a dispute</td><td>Every move has a deadline (2 minutes in the current design). A side that does not answer loses.</td></tr>
+      <tr><td>Replay a signed transaction on another chain</td><td>The chain id is part of every signature.</td></tr>
+      <tr><td>Swap a weight in the model</td><td>The weights are bound to the model id by a Merkle root.</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="gpu">
+  <h2>The GPU path</h2>
+  <p>Matrix products run on the GPU's integer tensor cores. Each 8-bit product is accumulated in exact 32-bit sums, and the activations are split into two 16-bit halves so no precision is lost. The result is <b>bit for bit the same as the CPU</b>, which is what lets anyone, on any hardware, check a result.</p>
+  <ul>
+    <li>At load, the executor runs a <b>self-test</b> against the CPU result. If it does not match, the GPU is not used.</li>
+    <li>Without a GPU, the CPU path gives the same answer so that a result can always be checked, but it is far too slow to be a way to earn: Vearl is built for GPUs.</li>
+  </ul>
+  <h3>Measured speed</h3>
+  <p>Qwen3-4B, one NVIDIA A10 against four CPU cores: 120 tokens in <b>1.2 s</b> against 17 s, 1,000 tokens in <b>9.4 s</b> against 169 s. Hashing the trace adds about 3.5 s on four cores for 1,000 tokens.</p>
+  <p class="cap">One GPU model has been tested so far. Other cards are expected to work and are covered by the self-test, but their speed is not yet measured.</p>
+</section>
+
+<section id="chain">
+  <h2>Changes to the chain</h2>
+  <ul>
+    <li><b>New genesis.</b> Testnet 2 starts a fresh chain. Testnet 1 balances do not carry over.</li>
+    <li><b>10-second blocks</b> (30 seconds in Testnet 1), so a challenge window of 30 blocks lasts about five minutes.</li>
+    <li><b>Chain id in every signature</b>, so a transaction signed for one network is invalid on another.</li>
+    <li><b>Late copies are harmless.</b> A second copy of a Draw, Close, Settle, Challenge or Move that arrives after the first has no effect on the job and costs only its fee. This stops a duplicate from blocking the sender's later transactions.</li>
+  </ul>
+</section>
+
+<section id="limits">
+  <h2>Said plainly</h2>
+  <ul>
+    <li>The code has <b>not been audited by a third party</b>. An internal security audit found and fixed sixteen issues; that is not a substitute.</li>
+    <li>Prices and bonds are <b>testnet values</b>. They will move once real measurements come in.</li>
+    <li>Only <b>one GPU model</b> has been benchmarked.</li>
+    <li>Context is limited to <b>1,024 tokens</b>.</li>
+    <li>A model's quality is that of its integer copy: close to the float original in every measurement we ran, never identical.</li>
+  </ul>
+  <div class="callout"><p>Don't trust it. Verify it. The code is public, and every step above can be checked by running it.</p></div>
+  <div class="ctas">
+    <a class="btn fill" href="/models/">See the four models</a>
+    <a class="btn line" href="/#run">Run a node</a>
+  </div>
+</section>
+
+</div>
+</div>
+</div>
+
+<footer class="footer">
+  <div class="wrap">
+    <div class="cols">
+      <div><a class="brand" href="/"><img src="/mark.svg" alt="" width="22" height="22">vearl</a><p>Proof of Useful Work · Verified Compute</p></div>
+      <div><h4>Testnet 2</h4><ul><li><a href="/models/">The four models</a></li><li><a href="/protocol/">Protocol</a></li><li><a href="/whitepaper/">Whitepaper</a></li><li><a href="/#run">Run a node</a></li><li><a href="/#faq">FAQ</a></li></ul></div>
+      <div><h4>Vearl</h4><ul><li><a href="https://vearl.org/" target="_blank" rel="noopener">Testnet 1 site</a></li><li><a href="https://vearl.org/team/" target="_blank" rel="noopener">Team</a></li><li><a href="https://github.com/vearl-verified-compute/vearl" target="_blank" rel="noopener">GitHub</a></li></ul></div>
+      <div><h4>Community</h4><ul><li><a href="https://discord.com/invite/8UxEtX9mE4" target="_blank" rel="noopener">Discord</a></li><li><a href="https://x.com/vearl_org" target="_blank" rel="noopener">X</a></li><li><span class="mail" data-u="contact" data-d="vearl.org">contact [at] vearl.org</span></li></ul></div>
+    </div>
+    <p class="legal">© 2026 Vearl · Founder: Clovis Anicet. Testnet software. Testnet tokens have no value and are not for sale. The code has not been audited by a third party. Nothing on this site is investment advice. Models belong to their authors; Vearl runs integer-quantized copies.</p>
+  </div>
+</footer>
+
+<script src="/assets/t2.js" defer></script>
+</body>
+</html>

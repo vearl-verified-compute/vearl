@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>The four models · Vearl Testnet 2</title>
+<meta name="description" content="Qwen3-Embedding-4B, Qwen3-4B, Pythagoras-Prover-4B and ESMC-6B: the four AI models of Vearl Testnet 2, their exact sizes, measured quality and floor prices.">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#000000">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="preload" href="/fonts/instrument-sans-normal-600.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/fonts/fonts.css">
+<link rel="stylesheet" href="/assets/t2.css">
+</head>
+<body class="has-banner no-js">
+<a class="skip" href="#main">Skip to content</a>
+<div class="banner" id="preview-note"><i></i>Private preview · Testnet 2 · not public, not indexed</div>
+
+<header class="nav" id="nav">
+  <div class="wrap">
+    <a class="brand" href="/" aria-label="Vearl Testnet 2, home"><img src="/mark.svg" alt="" width="22" height="22">vearl<span class="t2">Testnet 2</span></a>
+    <ul id="menu">
+      <li><a href="/#models">The four</a></li>
+      <li><a href="/#proof">How it is proven</a></li>
+      <li><a href="/models/" class="on">Models</a></li>
+      <li><a href="/protocol/">Protocol</a></li>
+      <li><a href="/whitepaper/">Whitepaper</a></li>
+      <li><a href="/#run">Run a node</a></li>
+      <li><a href="/#faq">FAQ</a></li>
+    </ul>
+    <a class="pill" href="https://discord.com/invite/8UxEtX9mE4" target="_blank" rel="noopener">Discord</a>
+    <button class="burger" id="burger" aria-label="Open the menu" aria-expanded="false" aria-controls="menu"><span></span><span></span></button>
+  </div>
+</header>
+
+<main id="main">
+
+<section class="mhero">
+  <div class="wrap">
+    <p class="eyebrow rv">The four models</p>
+    <h1 class="lines rv d1"><span class="ln"><span>Four models.</span></span><span class="ln"><span class="grad">Four ways to be useful.</span></span></h1>
+    <p class="lede rv d2">Each one is a real, open model of four to six billion parameters, converted to exact integer arithmetic so that every machine produces the same bits. Here is what each one does, what it measured, and what it costs.</p>
+  </div>
+</section>
+
+<nav class="mnav" aria-label="Models">
+  <div class="wrap">
+    <a href="#embedding" data-m="embedding">Embedding</a>
+    <a href="#chat" data-m="chat">Chat</a>
+    <a href="#prover" data-m="prover">Math prover</a>
+    <a href="#protein" data-m="protein">Protein</a>
+    <a href="#compare" data-m="compare">Side by side</a>
+  </div>
+</nav>
+
+<!-- ============================================================ 1 EMBEDDING -->
+<section class="mchap c1" id="embedding">
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <p class="eyebrow rv">Qwen3-Embedding-4B</p>
+        <h2 class="rv d1">Understands <span class="serif grad">meaning.</span></h2>
+        <p class="tag rv d2">Any text becomes 2,560 numbers.</p>
+        <p class="lede rv d3">Two texts that mean the same thing land close together. That is the engine behind search, matching, recommendations and clustering, and it is the cheapest of the four to run.</p>
+        <div class="chips rv d3"><span class="chip">4 B parameters</span><span class="chip">36 layers</span><span class="chip">Apache-2.0</span></div>
+      </div>
+      <div class="art-lg rv d2" aria-hidden="true"><canvas data-art="embed"></canvas></div>
+    </div>
+    <div class="cols3">
+      <div class="rv"><h3>What you can do</h3><ul><li><b>Search</b> by meaning, not by keyword.</li><li><b>Match</b> a question to the closest answer.</li><li><b>Group</b> thousands of texts by topic.</li></ul></div>
+      <div class="rv d1"><h3>Measured quality</h3><ul><li><b>0.998</b> average cosine against the float model (worst case 0.995).</li><li><b>0.8693</b> on the STS-B benchmark, against 0.8687 for the float original.</li></ul></div>
+      <div class="rv d2"><h3>Floor price</h3><ul><li><b>1.06 VRL</b> for a short text (8 tokens).</li><li><b>2.48 VRL</b> for a long one (200 tokens).</li><li>Two executions, k = 2.</li></ul></div>
+    </div>
+    <table class="spec rv">
+      <tr><th>Operations</th><td>757 in one program, 252 weight matrices</td></tr>
+      <tr><th>Weights</th><td>4,418,501,652 bytes (about 4.12 GiB), integer-quantized</td></tr>
+      <tr><th>Model id</th><td><span class="mono">819bdae8…</span> · weights root <span class="mono">53a953a5…</span></td></tr>
+      <tr><th>Longest input</th><td>1,024 tokens</td></tr>
+      <tr><th>Output</th><td>One vector of 2,560 integers, bit-for-bit the same on every machine</td></tr>
+    </table>
+    <p class="credit">Qwen3-Embedding-4B by the Qwen team, Apache-2.0. Vearl runs an integer-quantized copy.</p>
+  </div>
+</section>
+
+<!-- ============================================================ 2 CHAT -->
+<section class="mchap c2" id="chat">
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <p class="eyebrow rv">Qwen3-4B</p>
+        <h2 class="rv d1">Writes <span class="serif grad">and answers.</span></h2>
+        <p class="tag rv d2">One job. Every token committed.</p>
+        <p class="lede rv d3">A chat model. The whole reply is a single job: the executors commit to each token as it is chosen, so any one of them can be challenged afterwards. If you stop early, the unused part is refunded.</p>
+        <div class="chips rv d3"><span class="chip">4 B parameters</span><span class="chip">36 layers</span><span class="chip">Apache-2.0</span></div>
+      </div>
+      <div class="art-lg rv d2" aria-hidden="true"><div data-art="text" class="code"></div></div>
+    </div>
+    <div class="cols3">
+      <div class="rv"><h3>What you can do</h3><ul><li><b>Ask</b> questions and get written answers.</li><li><b>Choose</b> the sampling: temperature and cut-offs are part of the job.</li><li><b>Stop</b> whenever you like and get the rest refunded.</li></ul></div>
+      <div class="rv d1"><h3>Measured quality</h3><ul><li>Perplexity <b>16.87</b> in integers against 17.47 in float: no loss.</li><li><b>93 %</b> of next-word choices identical to the float model.</li><li>KL divergence <b>0.028</b>.</li></ul></div>
+      <div class="rv d2"><h3>Floor price</h3><ul><li><b>1.06 VRL</b> for a short text (8 tokens).</li><li><b>2.48 VRL</b> for a long one (200 tokens).</li><li>Two executions, k = 2.</li></ul></div>
+    </div>
+    <table class="spec rv">
+      <tr><th>Operations</th><td>760 per step, 253 weight matrices</td></tr>
+      <tr><th>Weights</th><td>4,809,301,236 bytes (about 4.48 GiB), integer-quantized</td></tr>
+      <tr><th>Model id</th><td><span class="mono">e87cb994…</span></td></tr>
+      <tr><th>Longest context</th><td>1,024 tokens</td></tr>
+      <tr><th>Example</th><td>"The capital of France is" → " Paris. The capital of Germany is Berlin. The capital of" (the same bits on every machine)</td></tr>
+    </table>
+    <p class="credit">Qwen3-4B by the Qwen team, Apache-2.0. Vearl runs an integer-quantized copy.</p>
+  </div>
+</section>
+
+<!-- ============================================================ 3 PROVER -->
+<section class="mchap c3" id="prover">
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <p class="eyebrow rv">Pythagoras-Prover-4B</p>
+        <h2 class="rv d1">Proves <span class="serif grad">theorems.</span></h2>
+        <p class="tag rv d2">Two checkers, one answer.</p>
+        <p class="lede rv d3">A model trained to write formal proofs in Lean. It is the one place where Vearl stacks two kinds of proof: the Lean checker says the proof is valid, and Vearl says the model really produced it.</p>
+        <div class="chips rv d3"><span class="chip">4 B parameters</span><span class="chip">Lean 4</span><span class="chip">Apache-2.0</span></div>
+      </div>
+      <div class="art-lg rv d2" aria-hidden="true"><div data-art="lean" class="code"></div></div>
+    </div>
+    <div class="cols3">
+      <div class="rv"><h3>What you can do</h3><ul><li><b>Submit</b> a statement written in Lean.</li><li><b>Receive</b> a candidate proof, produced and verified on chain.</li><li><b>Check</b> it yourself with the Lean compiler.</li></ul></div>
+      <div class="rv d1"><h3>Measured quality</h3><ul><li>Mathlib perplexity <b>4.735</b> in integers against 4.703 in float (+0.7 %).</li><li><b>94.6 %</b> of next-token choices identical.</li></ul></div>
+      <div class="rv d2"><h3>Floor price</h3><ul><li><b>4.78 VRL</b> for a 500-token proof.</li><li>1,891 GMAC of compute.</li><li>Two executions, k = 2.</li></ul></div>
+    </div>
+    <table class="spec rv">
+      <tr><th>Operations</th><td>760 per step</td></tr>
+      <tr><th>Weights</th><td>4,809,301,236 bytes (about 4.48 GiB), integer-quantized</td></tr>
+      <tr><th>Model id</th><td><span class="mono">ee245937…</span></td></tr>
+      <tr><th>Output</th><td>A proof text; a valid Lean proof is checked by Lean, not by Vearl</td></tr>
+    </table>
+    <p class="credit">Pythagoras-Prover-4B by its authors, Apache-2.0. Vearl runs an integer-quantized copy.</p>
+  </div>
+</section>
+
+<!-- ============================================================ 4 PROTEIN -->
+<section class="mchap c4" id="protein">
+  <div class="wrap">
+    <div class="top">
+      <div>
+        <p class="eyebrow rv">ESMC-6B</p>
+        <h2 class="rv d1">Reads <span class="serif grad">proteins.</span></h2>
+        <p class="tag rv d2">One vector per residue.</p>
+        <p class="lede rv d3">A protein language model. Give it an amino-acid sequence and it returns what it understood of every position, plus one summary vector for the whole molecule. The biggest of the four.</p>
+        <div class="chips rv d3"><span class="chip">6 B parameters</span><span class="chip">2,081 operations</span><span class="chip">Licence confirmed</span></div>
+      </div>
+      <div class="art-lg rv d2" aria-hidden="true"><canvas data-art="protein"></canvas></div>
+    </div>
+    <div class="cols3">
+      <div class="rv"><h3>What you can do</h3><ul><li><b>Embed</b> a protein to compare it with others.</li><li><b>Feed</b> the vectors to your own predictor.</li><li><b>Cluster</b> families of sequences.</li></ul></div>
+      <div class="rv d1"><h3>Measured quality</h3><ul><li>Per-residue cosine <b>0.9989</b> against the float model.</li><li>Pooled vector cosine <b>0.99975</b>.</li></ul></div>
+      <div class="rv d2"><h3>Floor price</h3><ul><li><b>2.28 VRL</b> for 100 residues.</li><li><b>4.88 VRL</b> for 300 residues.</li><li>Two executions, k = 2.</li></ul></div>
+    </div>
+    <table class="spec rv">
+      <tr><th>Operations</th><td>2,081 in one program, 560 weight matrices</td></tr>
+      <tr><th>Weights</th><td>6,368,017,896 bytes (about 5.93 GiB), integer-quantized</td></tr>
+      <tr><th>Model id</th><td><span class="mono">6a09437d…</span></td></tr>
+      <tr><th>Longest input</th><td>1,024 residues</td></tr>
+    </table>
+    <p class="credit">ESMC-6B by its authors, used with their confirmation that it may run on the testnet. Vearl runs an integer-quantized copy.</p>
+  </div>
+</section>
+
+<!-- ============================================================ COMPARE -->
+<section class="mchap" id="compare">
+  <div class="wrap">
+    <div class="head center rv">
+      <p class="eyebrow">Side by side</p>
+      <h2 class="big">The same rules for all four.</h2>
+      <p class="lede">Different models, one protocol. Each answer is computed twice, blind, committed, and open to challenge for about five minutes.</p>
+    </div>
+    <div class="tbl-wrap d rv">
+      <table class="t">
+        <thead><tr><th>Model</th><th>Does</th><th>Size on disk</th><th>Operations</th><th>Floor price</th></tr></thead>
+        <tbody>
+          <tr><td>Qwen3-Embedding-4B</td><td>Text to meaning</td><td class="n">4.12 GiB</td><td class="n">757</td><td class="n">1.06 / 2.48 VRL</td></tr>
+          <tr><td>Qwen3-4B</td><td>Chat and writing</td><td class="n">4.48 GiB</td><td class="n">760</td><td class="n">1.06 / 2.48 VRL</td></tr>
+          <tr><td>Pythagoras-Prover-4B</td><td>Lean proofs</td><td class="n">4.48 GiB</td><td class="n">760</td><td class="n">4.78 VRL</td></tr>
+          <tr><td>ESMC-6B</td><td>Proteins</td><td class="n">5.93 GiB</td><td class="n">2,081</td><td class="n">2.28 / 4.88 VRL</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note rv">Floor prices are for two executions. They are testnet values, to be tuned from measurements. Testnet tokens have no value. Quality figures were measured by comparing the integer model with its float original on public test sets.</p>
+    <div class="ctas center rv">
+      <a class="btn fill" href="/protocol/">How the proof works</a>
+      <a class="btn line" href="/#run">Run a node</a>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="footer">
+  <div class="wrap">
+    <div class="cols">
+      <div><a class="brand" href="/"><img src="/mark.svg" alt="" width="22" height="22">vearl</a><p>Proof of Useful Work · Verified Compute</p></div>
+      <div><h4>Testnet 2</h4><ul><li><a href="/models/">The four models</a></li><li><a href="/protocol/">Protocol</a></li><li><a href="/whitepaper/">Whitepaper</a></li><li><a href="/#run">Run a node</a></li><li><a href="/#faq">FAQ</a></li></ul></div>
+      <div><h4>Vearl</h4><ul><li><a href="https://vearl.org/" target="_blank" rel="noopener">Testnet 1 site</a></li><li><a href="https://vearl.org/team/" target="_blank" rel="noopener">Team</a></li><li><a href="https://github.com/vearl-verified-compute/vearl" target="_blank" rel="noopener">GitHub</a></li></ul></div>
+      <div><h4>Community</h4><ul><li><a href="https://discord.com/invite/8UxEtX9mE4" target="_blank" rel="noopener">Discord</a></li><li><a href="https://x.com/vearl_org" target="_blank" rel="noopener">X</a></li><li><span class="mail" data-u="contact" data-d="vearl.org">contact [at] vearl.org</span></li></ul></div>
+    </div>
+    <p class="legal">© 2026 Vearl · Founder: Clovis Anicet. Testnet software. Testnet tokens have no value and are not for sale. The code has not been audited by a third party. Nothing on this site is investment advice. Models belong to their authors; Vearl runs integer-quantized copies.</p>
+  </div>
+</footer>
+
+<script src="/assets/t2.js" defer></script>
+<script src="/assets/art.js" defer></script>
+</body>
+</html>
