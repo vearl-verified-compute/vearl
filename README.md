@@ -39,8 +39,9 @@ wrong.
 Anyone can recompute a result and challenge it, so a wrong answer cannot be hidden behind a faster machine. The GPU is where the work
 is done; a CPU can verify a result but is far too slow to earn from it.
 
-The design, with each claim labelled as implemented, measured, simulated or still open, is in the Testnet 2 whitepaper on
-[vearl.org](https://vearl.org).
+The design, with each claim labelled as implemented, measured, simulated or still open, is in the
+[Testnet 2 whitepaper](docs/whitepaper-testnet2.md). Two design notes go deeper: 16-bit integer operations
+([docs/23](docs/23-int16-arithmetic.md)) and large-model verification by blind re-execution ([docs/24](docs/24-large-model-verification.md)).
 
 Testnet 2 also brings a GPU path for executors, a chain identifier in every signed transaction (so a transaction can never be replayed on
 another network) and a full round of security fixes.
@@ -105,6 +106,8 @@ More demos (inference, rendering, linear algebra, endurance, chain split and mer
 | document | content |
 |---|---|
 | `docs/00`, `docs/01` | the candidate architecture and the state of the art |
+| `docs/whitepaper-testnet2.md` | **Testnet 2 whitepaper**: re-execution, exact integer models, the four models, the GPU path, economics, limits |
+| `docs/23`, `docs/24` | Testnet 2 design notes: 16-bit integer operations; verifying large models by blind re-execution (drafts: the code they describe is published step by step) |
 | `docs/02` | **design v1**: work, market, security, roadmap, GPU performance |
 | `docs/03` | attack analysis of the work (a low-rank flaw was found and fixed) |
 | `docs/04`, `docs/05` | economics and difficulty retargeting; compute types and what is verifiable |
