@@ -121,7 +121,7 @@ Initial state: balances = genesis allocation, nonces = 0. `prev` of block 0 = 32
 
 ### 10.2 Transfer transaction
 
-`Tx = from[32] || nonce u64 || fee u64 || TxKind`; `Transfer` = `u32` tag **0**, `to[32]`, `amount u64`. `SignedTx = Tx || sig` where `sig` is a byte vector encoded as `length u64 (=64) || 64 bytes`. The Ed25519 signature covers `bincode(Tx)` (key `from`). `id(tx) = H("vearl/tx/v1", bincode(SignedTx))`. Application, in order: check the signature; require `nonce = account nonce`, then increment it; debit `fee` (sufficient balance) and credit it to the **block's miner**; debit `amount` (sufficient balance) and credit it to `to`. Any error invalidates **the whole block**.
+`Tx = from[32] || nonce u64 || fee u64 || TxKind`; `Transfer` = `u32` tag **0**, `to[32]`, `amount u64`. `SignedTx = Tx || sig` where `sig` is a byte vector encoded as `length u64 (=64) || 64 bytes`. The Ed25519 signature (key `from`) covers `"vearl/tx/sign/v2 " || chain_id[32] || bincode(Tx)` where `chain_id` is the **genesis hash** of the chain: a signature made for one chain (devnet, a testnet, the mainnet) is worthless on any other, even for the same account and nonce (testnet 1 signed `bincode(Tx)` alone, so its transactions could be replayed on any chain sharing the account). `id(tx) = H("vearl/tx/v1", bincode(SignedTx))`. Application, in order: check the signature; require `nonce = account nonce`, then increment it; debit `fee` (sufficient balance) and credit it to the **block's miner**; debit `amount` (sufficient balance) and credit it to `to`. Any error invalidates **the whole block**.
 
 ### 10.3 Validation of a block (order of the checks)
 
