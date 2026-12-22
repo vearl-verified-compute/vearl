@@ -93,13 +93,13 @@
         <p class="eyebrow rv">Qwen3-4B</p>
         <h2 class="rv d1">Writes <span class="serif grad">and answers.</span></h2>
         <p class="tag rv d2">One job. Every token committed.</p>
-        <p class="lede rv d3">A chat model. The whole reply is a single job: the executors commit to each token as it is chosen, so any one of them can be challenged afterwards. If you stop early, the unused part is refunded.</p>
+        <p class="lede rv d3">A chat model. The whole reply is a single job: the executors commit to each token as it is chosen, so any one of them can be challenged afterwards. If the model ends its reply before the length you paid for, the unused part is refunded.</p>
         <div class="chips rv d3"><span class="chip">4 B parameters</span><span class="chip">36 layers</span><span class="chip">Apache-2.0</span></div>
       </div>
       <div class="art-lg rv d2" aria-hidden="true"><div data-art="text" class="code"></div></div>
     </div>
     <div class="cols3">
-      <div class="rv"><h3>What you can do</h3><ul><li><b>Ask</b> questions and get written answers.</li><li><b>Choose</b> the sampling: temperature and cut-offs are part of the job.</li><li><b>Stop</b> whenever you like and get the rest refunded.</li></ul></div>
+      <div class="rv"><h3>What you can do</h3><ul><li><b>Ask</b> questions and get written answers.</li><li><b>Choose</b> the sampling: temperature and cut-offs are part of the job.</li><li><b>Pay</b> for what was written: a reply that ends early is partly refunded.</li></ul></div>
       <div class="rv d1"><h3>Measured quality</h3><ul><li>Perplexity <b>16.87</b> in integers against 17.47 in float: no loss.</li><li><b>93 %</b> of next-word choices identical to the float model.</li><li>KL divergence <b>0.028</b>.</li></ul></div>
       <div class="rv d2"><h3>Floor price</h3><ul><li><b>1.06 VRL</b> for a short text (8 tokens).</li><li><b>2.47 VRL</b> for a long one (200 tokens).</li><li>Two executions, k = 2.</li></ul></div>
     </div>
@@ -130,7 +130,7 @@
     <div class="cols3">
       <div class="rv"><h3>What you can do</h3><ul><li><b>Submit</b> a statement written in Lean.</li><li><b>Receive</b> a candidate proof, produced and verified on chain.</li><li><b>Check</b> it yourself with the Lean compiler.</li></ul></div>
       <div class="rv d1"><h3>Measured quality</h3><ul><li>Mathlib perplexity <b>4.735</b> in integers against 4.703 in float (+0.7 %).</li><li><b>94.6 %</b> of next-token choices identical.</li></ul></div>
-      <div class="rv d2"><h3>Floor price</h3><ul><li><b>4.71 VRL</b> for a 500-token proof.</li><li>1,891 GMAC of compute.</li><li>Two executions, k = 2.</li></ul></div>
+      <div class="rv d2"><h3>Floor price</h3><ul><li><b>4.71 VRL</b> for a 500-token proof.</li><li>1,854 GMAC of compute.</li><li>Two executions, k = 2.</li></ul></div>
     </div>
     <table class="spec rv">
       <tr><th>Operations</th><td>652, one new row per token</td></tr>

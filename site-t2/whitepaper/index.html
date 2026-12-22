@@ -40,11 +40,11 @@
 
 <section class="mhero">
   <div class="wrap">
-    <p class="eyebrow rv">Whitepaper · Draft 0.2</p>
+    <p class="eyebrow rv">Whitepaper · Draft 0.3</p>
     <h1 class="lines rv d1"><span class="ln"><span>Useful work,</span></span><span class="ln"><span class="grad">checked by strangers.</span></span></h1>
     <p class="lede rv d2">How a proof-of-work chain runs four-to-six-billion-parameter AI models and proves every answer, without ever re-running a model itself.</p>
     <div class="wp-meta rv d3">
-      <span class="chip">21 December 2026</span>
+      <span class="chip">22 December 2026</span>
       <span class="chip">Testnet 2 specification</span>
       <span class="chip">Not audited</span>
       <span class="chip">Testnet tokens have no value</span>
@@ -215,6 +215,8 @@
     <tr><th>RmsNorm</th><td>exact integer square root over a group of features.</td></tr>
     <tr><th>Rope</th><td>rotary position encoding with integer cos and sin tables.</td></tr>
     <tr><th>Softmax</th><td>integer, from a fixed exponential table, causal or bidirectional.</td></tr>
+    <tr><th>Attention</th><td>Scores, Softmax and Context in one operation: only its output is committed. The models of Testnet 2 use it.</td></tr>
+    <tr><th>Tail</th><td>keeps the last rows, so what follows is computed only for the tokens that are generated.</td></tr>
     <tr><th>Lut, Mul, Add, Bias</th><td>table lookups (SiLU and others), products, saturating sums.</td></tr>
   </table>
   <p>Every operation has the property that <b>one output value can be recomputed from a small number of inputs</b>: a cell of a linear layer is one dot product of at most 10,000 terms, and the largest judged object is one softmax row or one normalisation group. That is what a judge needs.</p>
@@ -231,7 +233,7 @@
   <h3>Objects</h3>
   <p><b>Model.</b> <code>model_id = H("vearl/model/v1", arch_hash, weights_root)</code>. The architecture is the list of operations (649 to 1,841 entries), stored on chain. The weights are a Merkle root over the int8 rows and their multipliers: about 4 GB that are <b>not</b> on chain, distributed as content-addressed packs, which anyone can check against the root. In Testnet 2 the four models are fixed in the genesis; open registration comes after, because the chain cannot tell a bad model from a good one.</p>
   <p><b>Holders.</b> A worker declares the models it holds with a bond. It runs conformance vectors first and refuses to declare a model it does not reproduce. Not answering a drawn job costs part of the bond.</p>
-  <p><b>The trace.</b> Executing a model produces one output tensor per operation (about 20 per layer). Each tensor is a Merkle tree over chunks of 1,024 int16 values; the <b>trace root</b> is the Merkle root over the tensor roots, in operation order. Only the trace root and the result go on chain. An executor keeps one checkpoint per layer and recomputes any layer on demand during a dispute.</p>
+  <p><b>The trace.</b> Executing a model produces one output tensor per operation (about 20 per layer). Each tensor is a Merkle tree over chunks of 1,024 int16 values; the <b>trace root</b> is the Merkle root over the tensor roots, in operation order. Only the trace root and the result go on chain. An executor does not have to keep the whole trace: in a dispute it computes again what is asked.</p>
 
   <h3>The normal case</h3>
   <ol class="n">
@@ -278,7 +280,7 @@
   </ul>
   <h3>Cost, early stop and sampling</h3>
   <p>Every row is computed and hashed once, so the price is the compute of one pass over the prompt and the reply. The first design of Testnet 2 committed to one whole trace per token and to every attention score: at 900 tokens of context, one token took 0.555 s on an A10. It now takes 0.019 s, for the same tokens <span class="tag t-mea">Measured</span>.</p>
-  <p><b>Early stop is refunded.</b> The chain knows only the agreed root, so a job with a stop token settles with a claim of the tokens and steps root, which must hash to the agreed root. The executors are paid in proportion to the steps actually run, and the rest goes back to the client.</p>
+  <p><b>Early stop is refunded.</b> The chain knows only the agreed root, so a job with a stop token settles with a claim of the tokens and the trace root, which must hash to the agreed root. The executors are paid in proportion to the steps actually run, and the rest goes back to the client.</p>
   <p><b>Sampling</b> is integer too. Among the <i>top_k</i> (2 to 256) highest logits, each gets a weight that halves every 16 units of raw logit below the best, and the draw is <code>blake3(job id, step) mod total weight</code>. The judge recomputes the draw from the opened row exactly, so a wrong token is still decided by one row. The seed is public: a reproducible choice, not a secret one. The context limit is <b>32,768 tokens</b> (prompt and answer together); quality was measured up to 16,384.</p>
 </section>
 
@@ -309,13 +311,13 @@
 <!-- ====================================================================== GPU -->
 <section id="gpu">
   <h2>The GPU path</h2>
-  <p>A node built with GPU support puts the weights of each model it serves on an NVIDIA card and computes there the operations that cost the time: <code>Linear</code>, <code>MatMul</code>, <code>Scores</code>, <code>Context</code> and <code>Softmax</code>. Hashing and disputes stay on the CPU. <b>Nothing changes in the protocol</b>: the values are those of the CPU code, value for value.</p>
+  <p>A node built with GPU support puts the weights of each model it serves on an NVIDIA card and runs the whole program there. The keys and values of the attention stay in its memory, and the trace is hashed on the card too. The judge of a dispute runs on the CPU of every node. <b>Nothing changes in the protocol</b>: the values are those of the CPU code, value for value.</p>
   <h3>How it stays exact</h3>
   <p>Int8 tensor cores multiply signed bytes only. An int16 value is split into two signed planes, <i>v</i> = 256·hi + lo + 128, and the terms in 128 are added back from the sums of the rows. Every partial sum is an exact 32-bit integer for up to 65,536 terms. The recombination, the multiplier, the shift and the saturation are 64-bit integer arithmetic.</p>
   <h3>Safety</h3>
   <ul>
     <li>At load, the card runs a <b>self-test</b> against the reference functions with the largest magnitudes and the longest sums. A card that differs is not used.</li>
-    <li>Any failure during a job (no memory, a driver error) makes the CPU compute that operation.</li>
+    <li>Any failure during a job (no memory, a driver error) makes the CPU take the job over, with the same result and far more slowly.</li>
     <li>With no GPU, the CPU gives the same answer, so that anyone can check a result. It is a verification path, not a way to earn: the protocol is built for GPUs.</li>
   </ul>
   <h3>Measured speed</h3>
@@ -328,7 +330,7 @@
     </tbody>
   </table>
   <p class="cap"><span class="tag t-mea">Measured</span> on one card, one request. With 32 requests together, 887 tokens per second. The same model on 30 processor cores takes 1.3 s per token. Against an ordinary engine that proves nothing (llama.cpp with weights of the same size, same card), a verified token takes 1.5 to 1.6 times as long and reading a prompt 1.5 to 2.7 times <span class="tag t-mea">Measured</span>.</p>
-  <p>The four models give the same trace root and output on CPU and GPU, and a private network where one executor was an NVIDIA A10 on Linux and the other an RTX 4070 SUPER on Windows agreed on a Qwen3-4B reply and settled it <span class="tag t-mea">Measured</span>. A GPU path needs about the size of the model file in video memory (4 to 6.5 GB) plus a few hundred MB.</p>
+  <p>The four models give the same trace root and output on CPU and GPU, and a private network where one executor was an NVIDIA A10 on Linux and the other an RTX 4070 SUPER on Windows agreed on a Qwen3-4B reply and settled it <span class="tag t-mea">Measured</span>. It takes 4 to 6.5 GB of video memory for the file of each model, plus room for the work itself: a 12 GB card ran Qwen3-4B on 16,000 tokens, and a 24 GB card ran ESMC-6B on 1,000 residues.</p>
   <div class="callout"><p><b>Two cards, not all.</b> The same trace roots come out of an A10 (compute capability 8.6, Linux) and an RTX 4070 SUPER (8.9, Windows), at 512, 4,096 and 16,000 tokens <span class="tag t-mea">Measured</span>. Data-centre cards of the 8.0 and 9.0 families and the RTX 50 series were not measured <span class="tag t-opn">Open</span>; a card runs a self-test before it is used.</p></div>
 </section>
 
@@ -355,9 +357,9 @@
   <table class="tb nw">
     <thead><tr><th>Model</th><th>Input</th><th>Compute</th><th>Floor price</th></tr></thead>
     <tbody>
-      <tr><td>Qwen3-Embedding-4B</td><td>8 / 200 tokens</td><td>29 / 738 GMAC</td><td>1.06 / 2.48 VRL</td></tr>
-      <tr><td>Qwen3-4B</td><td>8 / 200 tokens</td><td>29 / 739 GMAC</td><td>1.06 / 2.48 VRL</td></tr>
-      <tr><td>Pythagoras-Prover-4B</td><td>500 tokens</td><td>1,891 GMAC</td><td>4.78 VRL</td></tr>
+      <tr><td>Qwen3-Embedding-4B</td><td>8 / 200 tokens</td><td>29 / 733 GMAC</td><td>1.06 / 2.47 VRL</td></tr>
+      <tr><td>Qwen3-4B</td><td>8 / 200 tokens</td><td>29 / 733 GMAC</td><td>1.06 / 2.47 VRL</td></tr>
+      <tr><td>Pythagoras-Prover-4B</td><td>500 tokens</td><td>1,854 GMAC</td><td>4.71 VRL</td></tr>
       <tr><td>ESMC-6B</td><td>100 / 300 residues</td><td>638 / 1,940 GMAC</td><td>2.28 / 4.88 VRL</td></tr>
     </tbody>
   </table>
@@ -437,7 +439,7 @@
       <tr><td>Fill the holder set with Sybils</td><td>The draw is weighted by <b>bond</b>, not by count: all <i>k</i> seats cost about <i>f<sup>k</sup></i>; beyond that, the public challenge.</td></tr>
       <tr><td>Grind the draw</td><td>The seed is a block hash found by proof of work: a try costs a block, which is not worth it for a job price.</td></tr>
       <tr><td>Executors and client collude to refund the escrow</td><td>The escrow goes to the executors, never back to the client: no gain.</td></tr>
-      <tr><td>Stall a dispute</td><td>Every move has a deadline (two minutes and a few blocks). A silent side loses.</td></tr>
+      <tr><td>Stall a dispute</td><td>Each side has one clock of 180 blocks for the whole dispute. A side whose clock runs out loses.</td></tr>
       <tr><td>Huge dispute transactions</td><td>A bounded judged object (one cell, one softmax row), at most <code>MAX_SEQ</code> tokens, and a cap on disputes judged per block.</td></tr>
       <tr><td>Swap a weight in the model</td><td>The weights are bound to the model id by a Merkle root; the file is re-checked at load.</td></tr>
       <tr><td>Replay a transaction on another network</td><td>The chain identifier is part of every signature.</td></tr>
@@ -459,7 +461,7 @@
     <li>Key files written with the default permissions, then restricted: now created with mode 0600 from the start.</li>
     <li>A challenge window that did not scale with long generations (above).</li>
   </ul>
-  <p>Dependencies were audited too: a handshake denial of service in the Noise library and a stack overflow in the JSON library were fixed by upgrades. Two advisories remain open, one in a curve library (a backend that a stable build does not compile, to be confirmed) and one for an unmaintained serialisation crate whose layout fixes the wire format. All of this is the work of the authors, not of a third party.</p>
+  <p>Dependencies were audited too: a handshake denial of service in the Noise library and a stack overflow in the JSON library were fixed by upgrades. Known vulnerabilities are now checked at every change of the code. Two advisories remain: one in a curve library, for a backend that a stable compiler never builds (the build refuses any other compiler), and one for an unmaintained serialisation crate whose layout fixes the wire format. A later review found that an honest party could be refused its last proof in a dispute about a wrong token; it is fixed since release rc29, before any network ran such jobs. All of this is the work of the authors, not of a third party.</p>
   <div class="callout"><p><b>Reminder.</b> Vearl makes no claim to be resistant to ASICs: an int8 matrix kernel sits exactly where accelerators already exist. The main defence is real demand, since the same GPUs serve AI workloads. The design does not claim that no attack exists, total anonymity, or that it is better than other proofs of useful work in practice; superiority must be shown by measurements.</p></div>
 </section>
 

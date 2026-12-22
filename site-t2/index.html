@@ -320,12 +320,12 @@
         <h2 class="big rv d1">Your GPU, doing the <span class="serif grad">thinking.</span></h2>
         <p class="lede rv d2 mt22">Executors earn the job price and stay honest because their own deposit is on the line. Bring a GPU, a deposit, and a model.</p>
         <ul class="facts rv d3 mt34">
-          <li><span>Hardware</span><div>An <b>NVIDIA GPU, Ampere or newer</b> (RTX 30 and 40 series, A10, A100, H100). Video memory about the size of the model file, 4 to 6.5 GB per model, plus a few hundred MB.</div></li>
+          <li><span>Hardware</span><div>An <b>NVIDIA GPU, Ampere or newer</b> (RTX 30 and 40 series, A10, A100, H100). 4 to 6.5 GB of video memory for the file of each model, plus room for the work itself: a 12 GB card ran Qwen3-4B on 16,000 tokens, and a 24 GB card ran ESMC-6B on 1,000 residues.</div></li>
           <li><span>Deposit</span><div>A bond of <b>5 VRL</b> by default, enough for jobs up to about 5.5 VRL. A higher bond serves bigger jobs.</div></li>
           <li><span>Earnings</span><div>The escrow of each job, after the 10 % burn, <b>shared equally</b> between the executors, after the five-minute challenge window.</div></li>
           <li><span>Watching</span><div>Any holder can recompute agreed jobs and challenge a wrong one: a correct challenge wins <b>half of the cheater's deposit</b>.</div></li>
         </ul>
-        <p class="note d rv mt20">Model files, the miner build and the download manifest are published at launch.</p>
+        <p class="note d rv mt20">The miner is already on GitHub. The genesis and the model files are published at launch.</p>
       </div>
       <div class="gpu-art rv d2" aria-hidden="true"><canvas id="gpu-art" width="900" height="780"></canvas></div>
     </div>
@@ -420,7 +420,7 @@
       <details><summary>Does "proven" mean the answer is true?</summary><div class="a"><p>No. It means the answer is exactly what the model computes for that input, and that nobody was able to cheat on it. Whether the model is right is a separate question, the same as anywhere else. For the prover model there is a nice separation: Lean checks the proof, Vearl checks the model.</p></div></details>
       <details><summary>Why two executors, and what if both lie?</summary><div class="a"><p>They are drawn blind, weighted by deposit, so an attacker holding a tenth of the deposits fills both seats one time in a hundred. And even then, any miner that holds the model can recompute the job during the five-minute window and challenge it. Jobs of high value use three executors.</p></div></details>
       <details><summary>What changes from Testnet 1?</summary><div class="a"><p>Testnet 2 starts from a new genesis. It adds large models verified by re-execution, a GPU path for executors, a chain identifier in every signed transaction (so a transaction can never be replayed on another network), and a full round of security fixes found by a code and protocol audit.</p></div></details>
-      <details><summary>Do I need a GPU?</summary><div class="a"><p>Yes. Vearl is built for NVIDIA GPUs, for mining and for running models. A CPU computes exactly the same bits, which is what lets anyone check a result, but it is the wrong tool: on four cores a step takes about 18 times longer than on one A10, a long context needs around 24 GB of memory, and every job has a deadline. Clients and watchers of small jobs can do without a GPU.</p></div></details>
+      <details><summary>Do I need a GPU?</summary><div class="a"><p>Yes. Vearl is built for NVIDIA GPUs, for mining and for running models. A CPU computes exactly the same bits, which is what lets anyone check a result, but it is the wrong tool: on 30 cores each token takes about 76 times longer than on one A10, and every job has a deadline. Clients and watchers of small jobs can do without a GPU.</p></div></details>
       <details><summary>Who owns the models?</summary><div class="a"><p>Qwen3-Embedding-4B and Qwen3-4B belong to the Qwen team and are released under Apache-2.0, as is Pythagoras-Prover-4B. ESMC-6B comes from Biohub; its authors have confirmed that it may run on the testnet, under their acceptable-use policy. Vearl runs integer-quantized copies and credits the originals.</p></div></details>
       <details><summary>Are testnet tokens worth anything?</summary><div class="a"><p>No. Testnet tokens exist only for testing and are not for sale. The team commits 7 % of the maximum mainnet supply to the contributors of five public testnets, and the share grows with each one: this one is 1.05 %, against 0.7 % for Testnet 1. The rules are published with the launch announcement.</p></div></details>
     </div>

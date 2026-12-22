@@ -88,18 +88,20 @@
 <section id="life">
   <h2>The life of a job</h2>
   <div class="life">
-    <div><div><h4>Create</h4><p>The client posts the job and locks the escrow. The chain refuses a job that pays less than its compute. Ten percent of the escrow is burned at this point.</p></div></div>
-    <div><div><h4>Commit</h4><p>Executors that hold the model and have posted a bond each send a <b>hash</b> of their result. Nobody can see anyone else's answer, so nobody can copy it.</p></div></div>
-    <div><div><h4>Reveal</h4><p>Once enough commitments are in, the executors reveal their results. A reveal that does not match its commitment is rejected.</p></div></div>
-    <div><div><h4>Draw</h4><p>Two blocks after the submission, the chain draws the executors that will count, weighted by their stake. Two by default, three for high-value jobs.</p></div></div>
-    <div><div><h4>Close, then wait</h4><p>If all drawn executors agree, the job closes and a challenge window of about five minutes (30 blocks of 10 seconds) opens.</p></div></div>
+    <div><div><h4>Submit</h4><p>The client posts the job and locks the escrow. The chain refuses a job that pays less than its compute. Ten percent of the escrow is burned at this point.</p></div></div>
+    <div><div><h4>Draw</h4><p>Two blocks later, the chain draws the executors among the miners that hold the model and have posted a bond, weighted by that bond. Two by default, three for high-value jobs.</p></div></div>
+    <div><div><h4>Commit</h4><p>Each drawn executor computes the answer alone and sends a <b>hash</b> of its result. Nobody can see anyone else's answer, so nobody can copy it.</p></div></div>
+    <div><div><h4>Reveal</h4><p>Once every commitment is in, the executors reveal their results. A reveal that does not match its commitment is rejected.</p></div></div>
+    <div><div><h4>Close, then wait</h4><p>If all drawn executors agree, the job closes and a challenge window of about five minutes (30 blocks of 10 seconds) opens. It is longer for long texts. If they disagree, the dispute starts.</p></div></div>
     <div><div><h4>Settle</h4><p>If nobody challenged, the executors are paid and their bonds are released.</p></div></div>
   </div>
   <div class="chain-demo">
     <p class="cap">The transactions of a normal job, in order</p>
-    <p><code>Create</code> → <code>Commit</code> ×2 → <code>Reveal</code> ×2 → <code>Draw</code> → <code>Close</code> → <code>Settle</code></p>
-    <p class="cap">And of a disputed one, between Close and Settle</p>
-    <p><code>Challenge</code> → <code>Move</code> × a few rounds → <code>Settle</code></p>
+    <p><code>Submit</code> → <code>Draw</code> → <code>Commit</code> ×2 → <code>Reveal</code> ×2 → <code>Close</code> → <code>Settle</code></p>
+    <p class="cap">When the two executors disagree</p>
+    <p><code>Close</code> → <code>Move</code> × about 50 → <code>Settle</code></p>
+    <p class="cap">When somebody else objects during the window</p>
+    <p><code>Challenge</code> → <code>Move</code> × about 50 → <code>Settle</code></p>
   </div>
 </section>
 
@@ -113,7 +115,7 @@
     <tr><th>Last round</th><td>The chain recomputes <b>one cell</b> from its inputs and the weights, and rules.</td></tr>
   </table>
   <p>Measured on real disagreements in Qwen3-4B: <b>43 to 51 moves, both sides counted, and 9 to 22 KB of evidence in total</b>. The chain never ran the model.</p>
-  <p>The loser's stake is split: <b>half to the honest executor, half burned</b>. Lying is never profitable, even if the other executor is also dishonest, because the burned half is gone for both.</p>
+  <p>The loser's stake is split: <b>half to the honest executor, half burned</b>. A liar that is caught loses at least as much as the job would have paid, and the burned half goes to nobody.</p>
 </section>
 
 <section id="public">
@@ -145,7 +147,7 @@
 <section id="generation">
   <h2>Writing text</h2>
   <p>A reply of hundreds of tokens is <b>one job</b>, not hundreds. For every token the executors commit to the sampled choice. The sampling rules (temperature and cut-offs) are part of the job, and the randomness comes from the chain, never from the executor, so every executor makes the same choice.</p>
-  <p>The client can stop at any time. The tokens not generated are <b>refunded</b>. The whole reply is one growing proof: each token adds a row to it and never changes the earlier ones, so an executor computes only what is new.</p>
+  <p>If the model ends its reply before the length that was paid for, the tokens not generated are <b>refunded</b>. The whole reply is one growing proof: each token adds a row to it and never changes the earlier ones, so an executor computes only what is new.</p>
   <p>The maximum context is 32,768 tokens in Testnet 2, prompt and answer together.</p>
 </section>
 
@@ -190,7 +192,7 @@
 <section id="limits">
   <h2>Said plainly</h2>
   <ul>
-    <li>The code has <b>not been audited by a third party</b>. An internal security audit found and fixed sixteen issues; that is not a substitute.</li>
+    <li>The code has <b>not been audited by a third party</b>. Our own security audits found and fixed several issues, the latest in the rules of the disputes; that is not a substitute.</li>
     <li>Prices and bonds are <b>testnet values</b>. They will move once real measurements come in.</li>
     <li><b>Two GPU models</b> have been measured: an NVIDIA A10 and an RTX 4070 SUPER.</li>
     <li>Reading a very long prompt is slow: about ten seconds for 16,000 tokens on an A10.</li>
