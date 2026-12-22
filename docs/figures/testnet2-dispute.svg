@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 -14 752 358" role="img" aria-label="A dispute narrows a trace of 757 operations to one recomputed cell in 17 rounds">
-<title>A dispute narrows a trace of 757 operations to one recomputed cell in 17 rounds</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-16 -14 752 358" role="img" aria-label="A dispute narrows a trace of 649 operations to one recomputed cell">
+<title>A dispute narrows a trace of 649 operations to one recomputed cell</title>
 <style>text{font:500 11.5px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#8e8e93;letter-spacing:.03em}.b{fill:#24242a}.h{fill:#f4bcd6}</style>
 <rect x="-16" y="-14" width="752" height="358" rx="18" fill="#0c0c0e"/>
-<text  x="40" y="16">Whole trace · 757 operations</text>
+<text  x="40" y="16">Whole trace · 649 operations</text>
 <rect class="b" x="40.0" y="24" width="640" height="14" rx="3"/>
 <rect class="h" x="413.9" y="24" width="45.7" height="14" rx="2"/>
-<text  x="40" y="60">One half · about 379 operations</text>
+<text  x="40" y="60">One half · about 325 operations</text>
 <rect class="b" x="276.8" y="68" width="320" height="14" rx="3"/>
 <rect class="h" x="425.4" y="68" width="22.9" height="14" rx="2"/>
 <text  x="40" y="104">… ten rounds later: one operation</text>

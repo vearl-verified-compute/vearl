@@ -37,7 +37,7 @@ Vearl is a proof-of-work blockchain whose work can be a paying client's computat
 
 This only works because every model runs in **exact integer arithmetic**: two honest machines, CPU or GPU, produce the same bits, so a difference is always a lie or a fault, never rounding.
 
-**4 open models, 4 to 6 billion parameters · fewer than 50 moves to find one wrong value · up to 22 KB of evidence for a whole dispute · 0 bits of difference between two GPUs and a CPU**
+**4 open models, 4 to 6 billion parameters · about 50 moves to find one wrong value · up to 22 KB of evidence for a whole dispute · 0 bits of difference between two GPUs and a CPU**
 
 > **Status.** Vearl is a testnet. The code has not been reviewed by a third party, and several security arguments in this paper are empirical or simulated, not proven. Testnet tokens have no value, are not for sale and are not an investment. Nothing here is financial advice.
 
@@ -253,7 +253,7 @@ If two revealed roots differ, the two workers play against the chain, which stor
 
 If the operation is an attention, whose value depends on every earlier token, the two sides first post the partial results of that one value (scores, then weights, then sums) and split again, so the judge never reads a whole row.
 
-On a real model, with one wrong value in Qwen3-4B, a dispute ends in **43 to 49 moves, both sides counted, and 9 to 22 KB in total** `[MEASURED]`. The clock matters: with only a few blocks for each answer, a cheater that also mines could win by leaving one answer out of its blocks. In simulation that wins 80 % of the disputes with 20 % of the mining power; with the clock, none up to 30 %, 0.3 % at 40 % and 17 % at 45 % `[SIMULATED]`. An accusation of a correct trace fails at step 4, because the judge recomputes the same value, so a wrong challenger loses its own challenge bond. The judged object is bounded, and the number of disputes judged per block is limited.
+On a real model, with one wrong value in Qwen3-4B, a dispute ends in **43 to 51 moves, both sides counted, and 9 to 22 KB in total** `[MEASURED]`. The clock matters: with only a few blocks for each answer, a cheater that also mines could win by leaving one answer out of its blocks. In simulation that wins 80 % of the disputes with 20 % of the mining power; with the clock, none up to 30 %, 0.3 % at 40 % and 17 % at 45 % `[SIMULATED]`. An accusation of a correct trace fails at step 4, because the judge recomputes the same value, so a wrong challenger loses its own challenge bond. The judged object is bounded, and the number of disputes judged per block is limited.
 
 ### Public challenge
 

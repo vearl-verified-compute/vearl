@@ -304,7 +304,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .speed .fillbar { height: 100%; width: 100%; border-radius: 99px; background: #4a4a50; transform-origin: left; transform: scaleX(0); transition: transform 1.6s cubic-bezier(.2, .7, .2, 1); }
 .speed .fillbar.gpu { background: var(--nacre); }
 .in .speed .fillbar.cpu { transform: scaleX(1); }
-.in .speed .fillbar.gpu { transform: scaleX(.055); }
+.in .speed .fillbar.gpu { transform: scaleX(.013); }
 .speed .row b { color: var(--ink); text-align: right; font-weight: 500; }
 
 /* ------------------------------------------------------------ executors */

@@ -31,7 +31,7 @@
   var stageChips = $$('#hunt-stages span'), roundEl = $('#hunt-round'), msg = $('#hunt-msg'), btn = $('#hunt-go');
   var stRange = $('#st-range'), stRangeL = $('#st-range-l'), stRounds = $('#st-rounds'), stBytes = $('#st-bytes'), stRerun = $('#st-rerun');
   var aL = $('#a-l'), aR = $('#a-r'), bL = $('#b-l'), bR = $('#b-r');
-  var TOTAL = 17, OPS = 757, CHUNKS = 20;
+  var TOTAL = 17, OPS = 649, CHUNKS = 20;
   var timer = null;
 
   function hex4(seed) { var s = (seed * 2654435761) >>> 0; return ('0000' + (s >>> 8 & 0xffff).toString(16)).slice(-4) + '…'; }
@@ -54,7 +54,7 @@
   function play() {
     reset();
     btn.disabled = true; btn.textContent = 'Playing…';
-    var rangeN = OPS, round = 0, bytes = 0, cheat = Math.floor(Math.random() * 757), lo = 0;
+    var rangeN = OPS, round = 0, bytes = 0, cheat = Math.floor(Math.random() * OPS), lo = 0;
     var seedBase = (Math.random() * 1e9) | 0;
     // positions inside the strip: the cheat's relative place in the current range
     function show(rel) {

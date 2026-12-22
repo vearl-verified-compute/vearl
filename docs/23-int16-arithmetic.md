@@ -74,7 +74,7 @@ The speed is that of a plain torch implementation with 64-bit integers everywher
 ## 6. Not done
 
 - Commitments of the tensors, model registry, job transactions, verification by re-execution and bisection to one operation.
-- Determinism measured on one GPU model against a CPU reference only: other GPU generations must be tested.
+- Determinism measured on two GPU models (A10, RTX 4070 SUPER) against a CPU reference: other GPU generations must be tested.
 - A dedicated GPU kernel (speed and memory); lengths beyond 2,048 tokens.
 - Larger and adversarial calibration: an unusual text could saturate a value (it stays verifiable, only less accurate).
 - Generation of text (key/value cache, deterministic sampling) for the chat and proof models.

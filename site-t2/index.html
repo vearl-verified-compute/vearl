@@ -97,7 +97,7 @@
           <p class="kicker">Qwen3-Embedding-4B</p>
           <h3>Understands <span class="serif">meaning.</span></h3>
           <p>Turns any text into 2,560 numbers that capture what it means. Search, matching, recommendations, clustering.</p>
-          <div class="meta"><span class="chip">4 B parameters</span><span class="chip">36 layers</span><span class="chip">757 operations</span></div>
+          <div class="meta"><span class="chip">4 B parameters</span><span class="chip">36 layers</span><span class="chip">649 operations</span></div>
           <p class="go"><a class="more" href="/models/#embedding">Learn more</a></p>
         </div>
         <div class="art"><canvas data-art="embed" aria-hidden="true"></canvas></div>
@@ -127,7 +127,7 @@
           <p class="kicker">ESMC-6B</p>
           <h3>Reads <span class="serif">proteins.</span></h3>
           <p>A protein language model. Gives every amino acid of a sequence its own vector, the starting point for structure and function work.</p>
-          <div class="meta"><span class="chip">6 B parameters</span><span class="chip">80 layers</span><span class="chip">2,081 operations</span></div>
+          <div class="meta"><span class="chip">6 B parameters</span><span class="chip">80 layers</span><span class="chip">1,841 operations</span></div>
           <p class="go"><a class="more" href="/models/#protein">Learn more</a></p>
         </div>
         <div class="art"><canvas data-art="protein" aria-hidden="true"></canvas></div>
@@ -243,7 +243,7 @@
   <div class="wrap">
     <div class="head rv">
       <p class="eyebrow">When they disagree</p>
-      <h2 class="big">Catching a cheat takes <span class="serif grad">17 questions.</span></h2>
+      <h2 class="big">Catching a cheat takes <span class="serif grad">a few questions.</span></h2>
       <p class="lede">The chain does not re-run the model. It asks both executors for the fingerprint of each half of the computation, keeps the half where they differ, and repeats. A few rounds later it holds one cell of one operation, and recomputes only that.</p>
     </div>
     <div class="hunt-box rv d1" id="hunt-box">
@@ -257,7 +257,7 @@
         <div class="who cheater" id="who-b"><h4>Executor B <em>one wrong value</em></h4><div class="hashes"><div id="b-l"><span>left</span><span>––––</span></div><div id="b-r"><span>right</span><span>––––</span></div></div></div>
       </div>
       <div class="hunt-stats">
-        <div><b id="st-range">757</b><span id="st-range-l">operations in doubt</span></div>
+        <div><b id="st-range">649</b><span id="st-range-l">operations in doubt</span></div>
         <div><b id="st-rounds">0</b><span>rounds played</span></div>
         <div><b id="st-bytes">0 B</b><span>evidence posted</span></div>
         <div><b id="st-rerun">0</b><span>operations re-run by the chain</span></div>
@@ -265,7 +265,7 @@
       <p class="hunt-msg" id="hunt-msg" aria-live="polite">Both executors ran the same model on the same text. One of them is about to change a single number.</p>
       <div class="hunt-actions"><button class="btn fill" id="hunt-go" type="button">Make one executor cheat</button></div>
     </div>
-    <p class="note d rv" id="hunt-note">An illustration of a measured dispute: one wrong cell in the 757-operation Qwen3-Embedding-4B program ended in 17 to 18 rounds and about 13 KB of evidence in total.</p>
+    <p class="note d rv" id="hunt-note">An illustration, with a wrong cell in a matrix product of the 649-operation Qwen3-Embedding-4B program. Real disputes measured on Qwen3-4B took 43 to 51 moves, both sides counted, and 9 to 22 KB of evidence in total.</p>
   </div>
 </section>
 
@@ -278,12 +278,12 @@
     </div>
     <div class="numbers">
       <div class="num wide dark rv">
-        <div class="v" data-count="18" data-suffix="×">0</div>
+        <div class="v" data-count="76" data-suffix="×">0</div>
         <h3>Faster with a GPU</h3>
-        <p>One generation step at 1,000 tokens of context on Qwen3-4B: 169 s of matrix work on four CPU cores, 9.4 s with one NVIDIA A10. Same bits.</p>
+        <p>One more token from Qwen3-4B after a prompt of 512, proof included: 1.34 s on 30 CPU cores, 0.018 s with one NVIDIA A10. Same bits.</p>
         <div class="speed" aria-hidden="true">
-          <div class="row"><span>4 CPU cores</span><div class="track"><div class="fillbar cpu"></div></div><b>169 s</b></div>
-          <div class="row"><span>NVIDIA A10</span><div class="track"><div class="fillbar gpu"></div></div><b>9.4 s</b></div>
+          <div class="row"><span>30 CPU cores</span><div class="track"><div class="fillbar cpu"></div></div><b>1.34 s</b></div>
+          <div class="row"><span>NVIDIA A10</span><div class="track"><div class="fillbar gpu"></div></div><b>0.018 s</b></div>
         </div>
       </div>
       <div class="num rv d1">
@@ -292,9 +292,9 @@
         <p>between the GPU and the reference CPU result, on all four models: the same trace root, the same output.</p>
       </div>
       <div class="num rv">
-        <div class="v" data-count="17" data-suffix="">0</div>
-        <h3>rounds to find a lie</h3>
-        <p>One wrong cell in a 757-operation model: 17 to 18 rounds, about 13 KB of evidence.</p>
+        <div class="v" data-count="51" data-suffix="">0</div>
+        <h3>moves at most to find a lie</h3>
+        <p>Measured on Qwen3-4B, both sides counted: 43 to 51 moves, 9 to 22 KB of evidence.</p>
       </div>
       <div class="num rv d1">
         <div class="v">0.998</div>
@@ -302,12 +302,12 @@
         <p>Cosine similarity of the integer Qwen3-Embedding-4B with the floating-point original. STS-B score 0.8693 against 0.8687.</p>
       </div>
       <div class="num rv d2">
-        <div class="v" data-count="1024" data-suffix="" data-sep="1">0</div>
+        <div class="v" data-count="32768" data-suffix="" data-sep="1">0</div>
         <h3>tokens per job</h3>
-        <p>The longest prompt plus answer one job can hold today, on any of the four models.</p>
+        <p>The longest prompt plus answer one job can hold. Run at 32,000 tokens on one card; quality measured up to 16,384.</p>
       </div>
     </div>
-    <p class="note rv">Speed: Qwen3-4B, prefix of 1,000 tokens, executed on four CPU cores of the build server versus its NVIDIA A10 (hashing of the trace, about 3.5 s on four cores, not included). Fidelity: Qwen3-Embedding-4B, measured against the floating-point model.</p>
+    <p class="note rv">Speed: Qwen3-4B, prompt of 512 tokens and 128 generated, commitments included, on 30 CPU cores of the build server and on its NVIDIA A10. Fidelity: Qwen3-Embedding-4B, measured against the floating-point model.</p>
   </div>
 </section>
 
@@ -350,9 +350,9 @@
       <table class="t">
         <thead><tr><th>Model</th><th>Input</th><th>Compute</th><th>Floor price</th></tr></thead>
         <tbody>
-          <tr><td>Qwen3-Embedding-4B</td><td class="n">8 / 200 tokens</td><td class="n">29 / 738 GMAC</td><td class="n">1.06 / 2.48 VRL</td></tr>
-          <tr><td>Qwen3-4B</td><td class="n">8 / 200 tokens</td><td class="n">29 / 739 GMAC</td><td class="n">1.06 / 2.48 VRL</td></tr>
-          <tr><td>Pythagoras-Prover-4B</td><td class="n">500 tokens</td><td class="n">1,891 GMAC</td><td class="n">4.78 VRL</td></tr>
+          <tr><td>Qwen3-Embedding-4B</td><td class="n">8 / 200 tokens</td><td class="n">29 / 733 GMAC</td><td class="n">1.06 / 2.47 VRL</td></tr>
+          <tr><td>Qwen3-4B</td><td class="n">8 / 200 tokens</td><td class="n">29 / 733 GMAC</td><td class="n">1.06 / 2.47 VRL</td></tr>
+          <tr><td>Pythagoras-Prover-4B</td><td class="n">500 tokens</td><td class="n">1,854 GMAC</td><td class="n">4.71 VRL</td></tr>
           <tr><td>ESMC-6B</td><td class="n">100 / 300 residues</td><td class="n">638 / 1,940 GMAC</td><td class="n">2.28 / 4.88 VRL</td></tr>
         </tbody>
       </table>
@@ -390,7 +390,7 @@
       <li class="rv"><h3><i></i>One GPU model so far</h3><p>Bit-exactness is measured on the NVIDIA A10 and the reference CPU. Other GPU families have not been measured yet.</p></li>
       <li class="rv d1"><h3><i></i>No outside audit</h3><p>The code is checked by 17 independent tests and fuzzers, and by our own security review. No third party has audited it.</p></li>
       <li class="rv"><h3><i></i>Prompts are public</h3><p>A job's input is in a transaction, like every job on the chain. Private inputs are out of scope for now.</p></li>
-      <li class="rv d1"><h3><i></i>1,024 tokens</h3><p>Prompt and answer together must fit in 1,024 tokens. Longer contexts need a cache that the protocol does not have yet.</p></li>
+      <li class="rv d1"><h3><i></i>Long prompts are slow</h3><p>A job holds up to 32,768 tokens, but reading 16,000 of them takes about ten seconds on an NVIDIA A10 before the first word.</p></li>
       <li class="rv"><h3><i></i>Exact is not the same as right</h3><p>The chain proves that a model ran as written, not that its answer is true. A model can still be wrong; we quantify how far our integer copies drift from the originals.</p></li>
       <li class="rv d1"><h3><i></i>Numbers are placeholders</h3><p>Prices, deposits and windows are testnet values. They will be tuned from what the network measures.</p></li>
     </ul>

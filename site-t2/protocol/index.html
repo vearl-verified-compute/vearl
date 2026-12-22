@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>The protocol · Vearl Testnet 2</title>
-<meta name="description" content="How Vearl Testnet 2 proves large AI model answers: blind re-execution, commit and reveal, a 17-round dispute that ends in one recomputed cell, and the money rules.">
+<meta name="description" content="How Vearl Testnet 2 proves large AI model answers: blind re-execution, commit and reveal, a dispute that ends in one recomputed cell, and the money rules.">
 <meta name="robots" content="noindex, nofollow">
 <meta name="theme-color" content="#000000">
 <meta name="color-scheme" content="dark">
@@ -78,7 +78,7 @@
 <section id="objects">
   <h2>What a job is made of</h2>
   <h3>The model</h3>
-  <p>A model is a fixed <b>program</b>: a list of operations (757 for Qwen3-Embedding-4B, 760 for the two 4B text models, 2,081 for ESMC-6B) that read weight matrices. Its identity on the chain is a hash of the program and a Merkle root of its weights, so nobody can swap a weight without changing the id.</p>
+  <p>A model is a fixed <b>program</b>: a list of operations (649 for Qwen3-Embedding-4B, 652 for the two 4B text models, 1,841 for ESMC-6B) that read weight matrices. Its identity on the chain is a hash of the program and a Merkle root of its weights, so nobody can swap a weight without changing the id.</p>
   <h3>The trace</h3>
   <p>Running the program leaves a <b>trace</b>: the fingerprint of the output of every operation. An executor does not publish the trace. It publishes one hash that commits to all of it.</p>
   <h3>The job</h3>
@@ -107,12 +107,12 @@
   <h2>When two executors disagree</h2>
   <p>The two sides hold the same program and different trace hashes. The chain asks the left half of the trace and the right half of the trace for their hashes. One half matches, the other does not. The chain keeps the half that does not match and asks again.</p>
   <table class="spec">
-    <tr><th>Rounds 1 to 10</th><td>The program is halved: 757 operations, then about 379, and so on, down to one operation.</td></tr>
-    <tr><th>Rounds 11 to 15</th><td>Inside that operation, the output is split into 20 chunks of 1,024 values, then halved down to one chunk.</td></tr>
-    <tr><th>Round 16</th><td>The honest side opens the chunk: 1,024 values with their proofs.</td></tr>
-    <tr><th>Round 17</th><td>The chain recomputes <b>one cell</b> from its inputs and the weights, and rules.</td></tr>
+    <tr><th>Rounds 1 to 10</th><td>The program is halved: 649 operations, then about 325, and so on, down to one operation.</td></tr>
+    <tr><th>Next rounds</th><td>Inside that operation, the output is cut into chunks of 1,024 values, then halved down to one chunk. For an attention, which reads every earlier token, the two sides also split the sum behind the disputed value.</td></tr>
+    <tr><th>Last but one</th><td>The honest side opens the chunk: 1,024 values with their proofs.</td></tr>
+    <tr><th>Last round</th><td>The chain recomputes <b>one cell</b> from its inputs and the weights, and rules.</td></tr>
   </table>
-  <p>Measured on a real disagreement in Qwen3-Embedding-4B: <b>17 to 18 rounds and about 13 KB of evidence in total</b>, the largest single move being 7 KB. The chain never ran the model.</p>
+  <p>Measured on real disagreements in Qwen3-4B: <b>43 to 51 moves, both sides counted, and 9 to 22 KB of evidence in total</b>. The chain never ran the model.</p>
   <p>The loser's stake is split: <b>half to the honest executor, half burned</b>. Lying is never profitable, even if the other executor is also dishonest, because the burned half is gone for both.</p>
 </section>
 
@@ -134,9 +134,9 @@
   <h3>Floor prices</h3>
   <p>For two executions (k = 2). The chain refuses a job below these.</p>
   <table class="spec">
-    <tr><th>Qwen3-Embedding-4B</th><td>1.06 VRL for 8 tokens · 2.48 VRL for 200 tokens</td></tr>
-    <tr><th>Qwen3-4B</th><td>1.06 VRL · 2.48 VRL</td></tr>
-    <tr><th>Pythagoras-Prover-4B</th><td>4.78 VRL for 500 tokens</td></tr>
+    <tr><th>Qwen3-Embedding-4B</th><td>1.06 VRL for 8 tokens · 2.47 VRL for 200 tokens</td></tr>
+    <tr><th>Qwen3-4B</th><td>1.06 VRL · 2.47 VRL</td></tr>
+    <tr><th>Pythagoras-Prover-4B</th><td>4.71 VRL for 500 tokens</td></tr>
     <tr><th>ESMC-6B</th><td>2.28 VRL for 100 residues · 4.88 VRL for 300 residues</td></tr>
   </table>
   <p class="cap">Testnet values, to be tuned from measurements. Testnet tokens have no value.</p>
@@ -145,8 +145,8 @@
 <section id="generation">
   <h2>Writing text</h2>
   <p>A reply of hundreds of tokens is <b>one job</b>, not hundreds. For every token the executors commit to the sampled choice. The sampling rules (temperature and cut-offs) are part of the job, and the randomness comes from the chain, never from the executor, so every executor makes the same choice.</p>
-  <p>The client can stop at any time. The tokens not generated are <b>refunded</b>. A challenge can target any step, and the bisection works the same way, inside that one step.</p>
-  <p>The maximum context is 1,024 tokens in Testnet 2.</p>
+  <p>The client can stop at any time. The tokens not generated are <b>refunded</b>. The whole reply is one growing proof: each token adds a row to it and never changes the earlier ones, so an executor computes only what is new.</p>
+  <p>The maximum context is 32,768 tokens in Testnet 2, prompt and answer together.</p>
 </section>
 
 <section id="attacks">
@@ -158,7 +158,7 @@
       <tr><td>Return a cheap fake answer</td><td>A second executor computes the real one. The dispute ends on one recomputed cell, and the cheater loses its stake.</td></tr>
       <tr><td>Both executors collude</td><td>Anyone can challenge during the window. One honest observer is enough, and it earns half the colluders' stake.</td></tr>
       <tr><td>Pick the executors that will agree</td><td>The draw happens two blocks after submission and is weighted by stake, not chosen by the client.</td></tr>
-      <tr><td>Stall a dispute</td><td>Every move has a deadline (2 minutes in the current design). A side that does not answer loses.</td></tr>
+      <tr><td>Stall a dispute</td><td>Each side has one clock for the whole dispute, like chess players: 180 blocks, about half an hour. A side whose clock runs out loses.</td></tr>
       <tr><td>Replay a signed transaction on another chain</td><td>The chain id is part of every signature.</td></tr>
       <tr><td>Swap a weight in the model</td><td>The weights are bound to the model id by a Merkle root.</td></tr>
     </tbody>
@@ -173,8 +173,8 @@
     <li>Without a GPU, the CPU path gives the same answer so that a result can always be checked, but it is far too slow to be a way to earn: Vearl is built for GPUs.</li>
   </ul>
   <h3>Measured speed</h3>
-  <p>Qwen3-4B, one NVIDIA A10 against four CPU cores: 120 tokens in <b>1.2 s</b> against 17 s, 1,000 tokens in <b>9.4 s</b> against 169 s. Hashing the trace adds about 3.5 s on four cores for 1,000 tokens.</p>
-  <p class="cap">One GPU model has been tested so far. Other cards are expected to work and are covered by the self-test, but their speed is not yet measured.</p>
+  <p>Qwen3-4B on one NVIDIA A10, proof included: a prompt of 512 tokens is read in <b>0.12 s</b>, then each token takes <b>17 ms</b>. After 16,000 tokens, each one takes 23 ms. Thirty CPU cores need 1.34 s per token.</p>
+  <p class="cap">The same trace roots were measured on an NVIDIA A10 with Linux and on an RTX 4070 SUPER with Windows. Other cards are covered by the self-test; their speed is not measured yet.</p>
 </section>
 
 <section id="chain">
@@ -192,8 +192,8 @@
   <ul>
     <li>The code has <b>not been audited by a third party</b>. An internal security audit found and fixed sixteen issues; that is not a substitute.</li>
     <li>Prices and bonds are <b>testnet values</b>. They will move once real measurements come in.</li>
-    <li>Only <b>one GPU model</b> has been benchmarked.</li>
-    <li>Context is limited to <b>1,024 tokens</b>.</li>
+    <li><b>Two GPU models</b> have been measured: an NVIDIA A10 and an RTX 4070 SUPER.</li>
+    <li>Reading a very long prompt is slow: about ten seconds for 16,000 tokens on an A10.</li>
     <li>A model's quality is that of its integer copy: close to the float original in every measurement we ran, never identical.</li>
   </ul>
   <div class="callout"><p>Don't trust it. Verify it. The code is public, and every step above can be checked by running it.</p></div>
