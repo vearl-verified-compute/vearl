@@ -201,6 +201,46 @@ fn a_wrong_token_with_right_steps_loses_on_the_logits() {
     assert!(n.c.check_supply_invariant());
 }
 
+/// A wrong token AND other steps after it (what a cheater that goes on from its wrong token has). The two trees of steps differ, but not at the step of that token: the honest side proves that
+/// step against ITS tree. The judge used to accept the tree of side A only: when the liar was side A, nobody else could make the last move, and both sides lost their stakes by default.
+#[test]
+fn a_wrong_token_followed_by_other_steps_loses_on_whichever_side_the_liar_is() {
+    let mut sides = [0, 0];
+    for lie in 1..5u32 {
+        let mut n = net();
+        let prompt = toks(5);
+        let (id, drawn) = start(&mut n, &prompt, 5, None, 2);
+        let (good, bad) = if lie % 2 == 0 { (drawn[0], drawn[1]) } else { (drawn[1], drawn[0]) };
+        let ph = prover(&n, &prompt, 5, None, None);
+        let mut pl = prover(&n, &prompt, 5, None, Some((3, 9)));
+        let truth = ph.claim().unwrap().tokens[1];
+        pl.lie_about_token(1, (truth + lie) % VOCAB as u32);
+        commit_reveal(&mut n, &id, &[(good, ph.root()), (bad, pl.root())]);
+        let liar_is_a = match status(&n, &id) {
+            InferStatus::Disputing { duel, .. } => duel.a.contains(&bad),
+            s => panic!("{s:?}"),
+        };
+        sides[liar_is_a as usize] += 1;
+        while let InferStatus::Disputing { duel, .. } = status(&n, &id) {
+            let me = if liar_is_a { Party::B } else { Party::A };
+            let last = matches!(duel.dispute.phase, Phase::Argmax { .. });
+            let (w, mv) = if last || duel.dispute.waiting_for().contains(&me) {
+                (good, ph.next_move(&duel.dispute, me)) // the liar does not help at the last move
+            } else {
+                (bad, pl.next_move(&duel.dispute, if liar_is_a { Party::A } else { Party::B }))
+            };
+            send(&mut n.c, who(&w), InferTx::Move { job: id, mv: mv.unwrap() }).unwrap();
+            let InferStatus::Disputing { duel: after, .. } = status(&n, &id) else { break };
+            assert!(!last || !matches!(after.dispute.phase, Phase::Argmax { .. }), "the proof of the honest side is refused (the liar is side {})", if liar_is_a { "A" } else { "B" });
+        }
+        let InferStatus::Agreed { workers, .. } = status(&n, &id) else { panic!("{:?}", status(&n, &id)) };
+        assert_eq!(workers, vec![good]);
+        assert!(!n.c.state.infer[&id].locked.contains_key(&bad));
+        assert!(n.c.check_supply_invariant());
+    }
+    assert!(sides[0] > 0 && sides[1] > 0, "both sides must be tried: {sides:?}");
+}
+
 #[test]
 fn a_root_that_commits_to_no_possible_generation_loses_without_a_dispute_game() {
     // an executor whose claim is longer than the limit: its root can be revealed, the first move of the dispute settles it

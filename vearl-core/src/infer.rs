@@ -1791,7 +1791,8 @@ impl Dispute {
             }
             (Phase::Argmax { step }, Move::Argmax { leaf, path, row }) => {
                 let (ca, cb) = self.claims.clone().ok_or("the claims are not known")?;
-                if !verify_proof(&ca.steps_root, leaf, step, &path, depth_for(self.ctx.gen as usize)) {
+                // the two trees of steps are the same up to this step but may differ after it: each side can only prove the step against its own tree
+                if ![&ca, &cb].iter().any(|c| verify_proof(&c.steps_root, leaf, step, &path, depth_for(self.ctx.gen as usize))) {
                     return bad("that is not the trace root of this step");
                 }
                 let (toks, shapes) = self.ctx.at_step(&ca.tokens[..step])?;
