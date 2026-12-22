@@ -51,7 +51,7 @@ pub fn tiled_id(client: &PubKey, nonce: u64, dims: (u8, u8, u8), a_roots: &[Hash
     h("vearl/tiled/v1", &parts)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TiledStatus {
     Open,
     Claimed { worker: PubKey, bond: u64 },
@@ -61,7 +61,7 @@ pub enum TiledStatus {
     Expired,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TiledJob {
     pub client: PubKey,
     /// (I, K, J) in blocks.
@@ -78,7 +78,7 @@ pub struct TiledJob {
     pub fetch_held: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TFetch {
     pub which: u8,
     pub i: u8,

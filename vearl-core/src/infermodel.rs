@@ -146,3 +146,39 @@ pub fn from_export(dir: &Path) -> Res<Model> {
 pub fn hex8(h: &Hash) -> String {
     h[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// The same model as a program of version 2 (docs/28): same weights, same outputs, another model id. `positions` > 0 makes the Rope tables again for that many
+/// positions, with the base `theta`; refused if the positions the model already has would change by a single unit.
+pub fn fuse(m: &Model, positions: usize, theta: f64) -> Result<Model, String> {
+    let (mut program, mut tables) = (m.program.fused()?, m.tables.clone());
+    if positions > 0 {
+        let mut made = std::collections::BTreeMap::new();
+        for op in &program.ops {
+            if let Op::Rope { head, cos, sin, .. } = op {
+                made.insert(*cos as usize, (*head as usize / 2, true));
+                made.insert(*sin as usize, (*head as usize / 2, false));
+            }
+        }
+        for (t, (half, cos)) in made {
+            let long: Vec<i16> = (0..positions * half)
+                .map(|x| {
+                    let a = (x / half) as f64 * theta.powf(-((x % half) as f64) / half as f64);
+                    (16384.0 * if cos { a.cos() } else { a.sin() }).round_ties_even() as i16
+                })
+                .collect();
+            let old = &tables[t];
+            let n = old.len().min(long.len());
+            let diff = old[..n].iter().zip(&long[..n]).filter(|(a, b)| a != b).count();
+            if diff > 0 {
+                return Err(format!("table {t}: {diff} of the {n} values the model has would change (another base than {theta}?)"));
+            }
+            if long.len() > old.len() {
+                program.tables[t] = TableSpec { len: long.len() as u32, root: tensor_root(&long) };
+                tables[t] = long;
+            }
+        }
+    }
+    let out = Model::new(program, m.mats.clone(), tables);
+    out.check()?;
+    Ok(out)
+}

@@ -100,6 +100,13 @@ impl InferWorker {
                 inbox.relock().push((id, prover));
                 return;
             }
+            if m.program.version() == 2 {
+                // (a test cheater: one wrong value in the row of the last token)
+                let bad_cell = cheat.and_then(|op| m.program.shapes_for(tokens.len()).ok().map(|sh| (op, tokens.len() - 1, (op * 131 + 17) % sh[op].1)));
+                let p = Prover::stream_pass(m, w, tokens, 1, bad_cell).map_err(|e| eprintln!("[infer] job {}: {e}", hex8(&id))).ok();
+                inbox.relock().push((id, p));
+                return;
+            }
             let shapes = m.program.shapes_for(tokens.len());
             // an honest run on a card that keeps the trace there: the host holds the output and the roots, the trace is computed again if a dispute needs it
             if cheat.is_none() && shapes.is_ok() {
@@ -127,6 +134,24 @@ impl InferWorker {
             };
             inbox.relock().push((id, prover));
         });
+    }
+
+    /// A watcher's work on an agreed result: compute the job again, and challenge a root that differs (once: a party of the job has its stake locked in it).
+    #[allow(clippy::too_many_arguments)]
+    fn watch_result(&mut self, id: JobId, j: &InferJob, root: &Hash, workers: &[PubKey], at: u64, at_ts: u64, chain: &Chain, me: &PubKey, pending: &[TxKind], height: u64, now: u64, out: &mut Vec<TxKind>) {
+        let st = &chain.state;
+        if !self.watch || j.client == *me || workers.contains(me) || j.locked.contains_key(me) || j.excluded.contains(me) || !j.challenge_is_open(&st.timing, height, now, at, at_ts) {
+            return;
+        }
+        match self.runs.get(&id) {
+            None => self.start(id, j.model, j.tokens.clone(), j.gen, j.eos, j.sampling),
+            Some(p) => {
+                let sent = pending.iter().any(|k| matches!(k, TxKind::Infer(InferTx::Challenge { job, .. }) if *job == id));
+                if p.root() != *root && st.holders.get(me).is_some_and(|h| h.bond >= j.stake) && !sent {
+                    out.push(TxKind::Infer(InferTx::Challenge { job: id, root: p.root() }));
+                }
+            }
+        }
     }
 
     /// What this node should send now.
@@ -201,6 +226,12 @@ impl InferWorker {
                     } else {
                         None
                     };
+                    if party.is_none() {
+                        if let InferStatus::Agreed { root, workers, at, at_ts, .. } = &j.status {
+                            // another challenge is being heard: ours is filed all the same, the window does not wait for that one to end
+                            self.watch_result(id, j, root, workers, *at, *at_ts, chain, &me, pending, height, now, &mut out);
+                        }
+                    }
                     if let Some(party) = party {
                         match self.runs.get(&id) {
                             None => self.start(id, j.model, j.tokens.clone(), j.gen, j.eos, j.sampling),
@@ -231,15 +262,8 @@ impl InferWorker {
                                 push(&mut out, InferTx::Settle { job: id });
                             }
                         }
-                    } else if self.watch && j.client != me && j.challenge_is_open(&st.timing, height, now, *at, *at_ts) {
-                        match self.runs.get(&id) {
-                            None => self.start(id, j.model, j.tokens.clone(), j.gen, j.eos, j.sampling),
-                            Some(p) => {
-                                if p.root() != *root && holder.bond >= j.stake && !has(&|m| matches!(m, InferTx::Challenge { job, .. } if *job == id)) {
-                                    push(&mut out, InferTx::Challenge { job: id, root: p.root() });
-                                }
-                            }
-                        }
+                    } else {
+                        self.watch_result(id, j, root, workers, *at, *at_ts, chain, &me, pending, height, now, &mut out);
                     }
                 }
                 _ => {}

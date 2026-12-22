@@ -19,6 +19,12 @@ fn key(s: u8) -> SigningKey {
     SigningKey::from_bytes(&[s; 32])
 }
 
+fn v2() -> Model {
+    let a = model();
+    let p = a.program.fused().unwrap();
+    Model::new(p, a.mats, a.tables)
+}
+
 fn genesis(model: &Model) -> GenesisConfig {
     let mut g = devnet_genesis();
     g.target = u64::MAX / 256;
@@ -33,7 +39,9 @@ fn genesis(model: &Model) -> GenesisConfig {
 fn spawn(g: &GenesisConfig, peers: Vec<String>, seed: u8, worker: Option<WorkerCfg>) -> NodeHandle {
     // the test chain makes a block per second: let a transaction that a reorganisation invalidated go before the phase windows run out
     std::env::set_var("VEARL_STUCK_SECS", "5");
-    spawn_node(NodeConfig { genesis: g.clone(), listen: "127.0.0.1:0".into(), peers, mine_key: Some(key(seed)), use_gpu: false, log: false, worker, data_dir: None }).unwrap()
+    let n = spawn_node(NodeConfig { genesis: g.clone(), listen: "127.0.0.1:0".into(), peers, mine_key: Some(key(seed)), use_gpu: false, log: false, worker, data_dir: None }).unwrap();
+    SEEN.lock().unwrap().push((format!("{:?} node {seed} ({:02x})", std::thread::current().name(), pubkey(&key(seed))[0]), n.shared.clone()));
+    n
 }
 
 fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
@@ -44,8 +52,19 @@ fn wait(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("timeout: {what}");
+    panic!("timeout: {what}\n{}", SEEN.lock().unwrap().iter().map(|(name, n)| { let n = n.node.lock().unwrap(); format!("{name}: height {} tip {:02x?} peers {} pending {:?} jobs {:?}\n", n.chain.height(), &n.chain.tip_hash()[..4], n.peer_count(),
+        n.mempool.iter().map(|t| format!("{:02x}:{} (expected {}) {:.90}", t.tx.from[0], t.tx.nonce, n.chain.state.nonce(&t.tx.from), format!("{:?}", t.tx.kind))).collect::<Vec<_>>(), n.chain.state.infer.values().map(|j| format!("{:.300}", format!("{:?}", j.status))).collect::<Vec<_>>()) }).collect::<String>());
 }
+
+/// Everything that was said about large-model jobs on the chain of a node: height, time after the first block, block time, who, what.
+fn history(n: &NodeHandle) -> String {
+    let n = n.shared.node.lock().unwrap();
+    let t0 = n.chain.blocks.head(0).map(|h| h.timestamp).unwrap_or(0);
+    n.chain.blocks.iter().flat_map(|b| b.txs.iter().filter(|t| matches!(t.tx.kind, TxKind::Infer(_))).map(|t| format!("h {} +{} s, {:02x}: {:.110}\n", b.header.height, b.header.timestamp.saturating_sub(t0), t.tx.from[0], format!("{:?}", t.tx.kind))).collect::<Vec<_>>()).collect()
+}
+
+/// The nodes of the tests, to show their state when one waits for ever.
+static SEEN: std::sync::Mutex<Vec<(String, std::sync::Arc<vearl_core::net::Shared>)>> = std::sync::Mutex::new(vec![]);
 
 fn client_tx(node: &NodeHandle, client: &SigningKey, kind: TxKind) -> Msg {
     let nonce = match request(&node.addr, &Msg::GetAccount(pubkey(client))).unwrap() {
@@ -83,6 +102,12 @@ fn run_job(g: &GenesisConfig, model: &Model, cheat: [Option<usize>; 2]) -> (Node
     wait("connected", 30, || w2.peer_count() >= 1 && miner.peer_count() >= 1);
     let mid = model.id();
     wait("both workers hold the model", 60, || seed.shared.node.lock().unwrap().chain.state.holders.values().filter(|h| h.models.contains(&mid)).count() == 2);
+    // The date of a block may be up to a minute ahead, so a new chain with a fixed difficulty makes its first ~55 blocks in less than a second: the delays of a job would run out there
+    // before anybody can answer. From here on it makes one block per second.
+    wait("the first burst of blocks is over", 60, || {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        miner.shared.node.lock().unwrap().chain.tip_ts() >= now + MAX_FUTURE - 8
+    });
     let client = key(100);
     let prompt = toks(5);
     let nonce = match request(&miner.addr, &Msg::GetAccount(pubkey(&client))).unwrap() {
@@ -108,7 +133,13 @@ fn read_generated(miner: &NodeHandle, executor: &NodeHandle, id: JobId) -> Vec<u
 
 #[test]
 fn two_honest_nodes_generate_in_one_job_and_the_client_can_check_the_tokens() {
-    let model = model();
+    honest_nodes(model());
+}
+#[test]
+fn version_2_two_honest_nodes_generate_and_are_paid() {
+    honest_nodes(v2());
+}
+fn honest_nodes(model: Model) {
     let g = genesis(&model);
     let (a, b, miner, id, _) = run_job(&g, &model, [None, None]);
     wait("the job is agreed", 150, || matches!(status(&miner, &id).as_deref(), Some("agreed") | Some("settled")));
@@ -130,7 +161,13 @@ fn two_honest_nodes_generate_in_one_job_and_the_client_can_check_the_tokens() {
 
 #[test]
 fn a_node_that_cheats_at_a_step_of_the_generation_is_beaten_by_the_nodes_alone() {
-    let model = model();
+    cheated(model());
+}
+#[test]
+fn version_2_a_node_that_cheats_is_beaten_by_the_nodes_alone() {
+    cheated(v2());
+}
+fn cheated(model: Model) {
     let g = genesis(&model);
     let (a, b, miner, id, _) = run_job(&g, &model, [None, Some(4)]);
     let t0 = Instant::now();
@@ -143,10 +180,11 @@ fn a_node_that_cheats_at_a_step_of_the_generation_is_beaten_by_the_nodes_alone()
         }
         status(&miner, &id).as_deref() == Some("settled")
     });
+    let told = history(&miner);
     let n = miner.shared.node.lock().unwrap();
     assert!(n.chain.check_supply_invariant());
     let (honest, cheater) = (pubkey(&key(110)), pubkey(&key(111)));
-    assert_eq!(n.chain.state.rep.get(&honest).map(|r| r.done), Some(1), "the honest node was paid");
+    assert_eq!(n.chain.state.rep.get(&honest).map(|r| r.done), Some(1), "the honest node was paid\n{told}");
     assert_eq!(n.chain.state.rep.get(&cheater).map(|r| r.slashed), Some(1), "the cheater lost its stake");
     drop(n);
     // the agreed tokens are the honest ones
@@ -165,6 +203,12 @@ fn run_custom(g: &GenesisConfig, model: &Model, eos: Option<u32>, sampling: Opti
     wait("connected", 30, || w2.peer_count() >= 1 && miner.peer_count() >= 1);
     let mid = model.id();
     wait("both workers hold the model", 60, || seed.shared.node.lock().unwrap().chain.state.holders.values().filter(|h| h.models.contains(&mid)).count() == 2);
+    // The date of a block may be up to a minute ahead, so a new chain with a fixed difficulty makes its first ~55 blocks in less than a second: the delays of a job would run out there
+    // before anybody can answer. From here on it makes one block per second.
+    wait("the first burst of blocks is over", 60, || {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        miner.shared.node.lock().unwrap().chain.tip_ts() >= now + MAX_FUTURE - 8
+    });
     let client = key(100);
     let prompt = toks(5);
     let nonce = match request(&miner.addr, &Msg::GetAccount(pubkey(&client))).unwrap() {
@@ -206,7 +250,13 @@ fn a_job_with_a_stop_token_is_settled_by_the_workers_with_its_claim() {
 
 #[test]
 fn a_drawn_generation_between_real_nodes_agrees_and_is_paid() {
-    let model = model();
+    drawn(model());
+}
+#[test]
+fn version_2_a_drawn_generation_agrees_and_is_paid() {
+    drawn(v2());
+}
+fn drawn(model: Model) {
     let g = genesis(&model);
     let s = Sampling { top_k: 8, unit: 4000 };
     let (a, b, miner, id) = run_custom(&g, &model, None, Some(s));

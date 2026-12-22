@@ -80,6 +80,12 @@ fn run_job(g: &GenesisConfig, model: &Model, cheat: [Option<usize>; 2]) -> (Node
     wait("connected", 30, || w2.peer_count() >= 1 && miner.peer_count() >= 1);
     let mid = model.id();
     wait("both workers hold the model", 60, || seed.shared.node.lock().unwrap().chain.state.holders.values().filter(|h| h.models.contains(&mid)).count() == 2);
+    // The date of a block may be up to a minute ahead, so a new chain with a fixed difficulty makes its first ~55 blocks in less than a second: the delays of a job would run out there
+    // before anybody can answer. From here on it makes one block per second.
+    wait("the first burst of blocks is over", 60, || {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        miner.shared.node.lock().unwrap().chain.tip_ts() >= now + MAX_FUTURE - 8
+    });
     let client = key(100);
     let toks = tokens(20, 3);
     let nonce = match request(&miner.addr, &Msg::GetAccount(pubkey(&client))).unwrap() {

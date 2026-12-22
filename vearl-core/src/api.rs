@@ -253,7 +253,7 @@ fn blocks(sh: &Arc<Shared>, q: &str) -> Response {
     if tip == 0 {
         return Response::json(200, &json!({ "blocks": [] }));
     }
-    let list: Vec<Value> = (0..limit).filter_map(|k| start.checked_sub(k)).filter_map(|h| n.chain.blocks.get(h as usize)).map(|b| block_json(b, false)).collect();
+    let list: Vec<Value> = (0..limit).filter_map(|k| start.checked_sub(k)).filter_map(|h| n.chain.blocks.get(h as usize)).map(|b| block_json(&b, false)).collect();
     Response::json(200, &json!({ "tip": tip, "blocks": list }))
 }
 
@@ -262,12 +262,12 @@ fn block(sh: &Arc<Shared>, arg: &str) -> Response {
     let found = if let Ok(h) = arg.parse::<usize>() {
         n.chain.blocks.get(h)
     } else if let Some(hh) = hash_arg(arg) {
-        n.chain.blocks.iter().rev().find(|b| b.header.hash() == hh)
+        n.chain.blocks.find(&hh).and_then(|h| n.chain.blocks.get(h))
     } else {
         return Response::error(400, "height or hash expected");
     };
     match found {
-        Some(b) => Response::json(200, &block_json(b, true)),
+        Some(b) => Response::json(200, &block_json(&b, true)),
         None => Response::error(404, "unknown block"),
     }
 }
@@ -275,7 +275,12 @@ fn block(sh: &Arc<Shared>, arg: &str) -> Response {
 fn tx(sh: &Arc<Shared>, arg: &str) -> Response {
     let Some(id) = hash_arg(arg) else { return Response::error(400, "64-character hexadecimal transaction id expected") };
     let n = sh.node.relock();
-    for b in n.chain.blocks.iter().rev() {
+    let height = {
+        let mut ix = sh.index.relock();
+        ix.sync(&n.chain);
+        ix.tx_height(&id)
+    };
+    if let Some(b) = height.and_then(|h| n.chain.blocks.get(h as usize)) {
         if let Some(t) = b.txs.iter().find(|t| t.id() == id) {
             let mut v = tx_json(t);
             v["status"] = json!("confirmed");
@@ -570,14 +575,14 @@ fn miners(sh: &Arc<Shared>, q: &str) -> Response {
     let n = sh.node.relock();
     let mut by: std::collections::HashMap<PubKey, (u64, u64, u64, u64)> = std::collections::HashMap::new(); // blocks, useful, last height, reward
     let mut total = 0u64;
-    for b in n.chain.blocks.iter().rev().take(window) {
-        let e = by.entry(b.header.miner).or_insert((0, 0, 0, 0));
+    for (h, b) in n.chain.blocks.heads().iter().enumerate().rev().take(window) {
+        let e = by.entry(n.chain.blocks.miner(b)).or_insert((0, 0, 0, 0));
         e.0 += 1;
-        if !matches!(b.header.class, WorkClass::Native) {
+        if b.useful {
             e.1 += 1;
         }
-        e.2 = e.2.max(b.header.height);
-        e.3 += base_reward(b.header.height);
+        e.2 = e.2.max(h as u64);
+        e.3 += base_reward(h as u64);
         total += 1;
     }
     let mut rows: Vec<(PubKey, (u64, u64, u64, u64))> = by.into_iter().collect();
@@ -612,7 +617,7 @@ fn chart(sh: &Arc<Shared>, q: &str) -> Response {
     let from = len.saturating_sub(count);
     let (mut heights, mut times, mut txs, mut classes, mut targets, mut miners) = (vec![], vec![], vec![], vec![], vec![], vec![]);
     let mut seen: Vec<String> = Vec::new();
-    for b in &n.chain.blocks[from..] {
+    for b in n.chain.blocks.iter_from(from) {
         let h = &b.header;
         heights.push(h.height);
         times.push(h.timestamp);
@@ -651,10 +656,15 @@ fn search(sh: &Arc<Shared>, q: &str) -> Response {
         }
     }
     if let Some(id) = hash_arg(&raw) {
-        if n.chain.blocks.iter().rev().any(|b| b.header.hash() == id) {
+        if n.chain.blocks.find(&id).is_some() {
             return Response::json(200, &json!({ "type": "block", "id": hex(&id) }));
         }
-        if n.chain.blocks.iter().rev().any(|b| b.txs.iter().any(|t| t.id() == id)) || n.mempool.iter().any(|t| t.id() == id) {
+        let in_chain = {
+            let mut ix = sh.index.relock();
+            ix.sync(&n.chain);
+            ix.tx_height(&id).is_some()
+        };
+        if in_chain || n.mempool.iter().any(|t| t.id() == id) {
             return Response::json(200, &json!({ "type": "tx", "id": hex(&id) }));
         }
         let st = &n.chain.state;
@@ -671,7 +681,7 @@ fn search(sh: &Arc<Shared>, q: &str) -> Response {
 
 
 /// History of an address: transactions sent or received (transfers), most recent first; pending ones come first.
-/// Backward walk over the blocks, bounded (no index: enough for a testnet).
+/// The index says in which blocks to look.
 fn address_txs(sh: &Arc<Shared>, arg: &str, q: &str) -> Response {
     let pk = match parse_address(arg) {
         Ok(p) => p,
@@ -692,7 +702,13 @@ fn address_txs(sh: &Arc<Shared>, arg: &str, q: &str) -> Response {
             v
         })
         .collect();
-    'scan: for b in n.chain.blocks.iter().rev().take(200_000) {
+    // (a transaction is in each of these blocks: at most `limit` of them are read)
+    let heights: Vec<u32> = {
+        let mut ix = sh.index.relock();
+        ix.sync(&n.chain);
+        ix.account_heights(&pk).iter().rev().take(limit).copied().collect()
+    };
+    'scan: for b in heights.iter().map_while(|h| n.chain.blocks.get(*h as usize)) {
         for t in b.txs.iter().rev().filter(|t| involves(t)) {
             if out.len() >= limit {
                 break 'scan;

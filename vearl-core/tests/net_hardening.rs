@@ -111,3 +111,19 @@ fn an_http_handler_that_panics_does_not_use_up_the_places() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(ask("/other").starts_with("HTTP/1.1 404"), "the server must still answer after 70 panicking requests");
 }
+
+/// The position of a message in `Msg` is its number on the wire: a message added in the middle would change the meaning of the next ones for the nodes of an earlier release.
+#[test]
+fn the_numbers_of_the_messages_do_not_move() {
+    let n = |m: &Msg| u32::from_le_bytes(bincode::serialize(m).unwrap()[..4].try_into().unwrap());
+    let h = [0u8; 32];
+    // released (rc27)
+    for (m, want) in [(Msg::GetStatus, 7), (Msg::RelayResponse { resp: vec![] }, RELAY), (Msg::OpsBoxZ(vec![]), RELAY + 2), (Msg::GetProbe { bytes: 0, nonce: 0 }, RELAY + 3), (Msg::Probe(vec![]), RELAY + 4)] {
+        assert_eq!(n(&m), want, "{m:?}");
+    }
+    // since
+    for (m, want) in [(Msg::GetBlock(h), RELAY + 6), (Msg::GetInferQuote { model: h, prompt: 0, new: 0, k: 2 }, RELAY + 7), (Msg::InferQuote { floor: 0, most: 0 }, RELAY + 8)] {
+        assert_eq!(n(&m), want, "{m:?}");
+    }
+}
+const RELAY: u32 = 68;

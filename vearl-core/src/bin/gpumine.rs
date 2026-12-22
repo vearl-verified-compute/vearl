@@ -36,7 +36,7 @@ fn main() {
         let v = t1.elapsed().as_secs_f64() * 1e3;
         mine_ms += m;
         verify_ms += v;
-        println!("  block #{h:<3} mined={m:>8.1} ms ({} sigma)   verified (CPU, 1 tile)={v:>7.2} ms", chain.blocks[h as usize].header.extra_nonce + 1);
+        println!("  block #{h:<3} mined={m:>8.1} ms ({} sigma)   verified (CPU, 1 tile)={v:>7.2} ms", chain.blocks.last().expect("a block").header.extra_nonce + 1);
     }
     println!("\n{blocks} blocks valid for the CPU validator. Average: mining {:.1} ms/block ({} sigma in total), verification {:.2} ms/block",
         mine_ms / blocks as f64, sigmas, verify_ms / blocks as f64);

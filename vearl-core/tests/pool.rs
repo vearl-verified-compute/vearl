@@ -229,7 +229,7 @@ fn pool_mines_blocks_splits_the_rewards_and_pays_on_chain() {
         .chain
         .blocks
         .iter()
-        .flat_map(|b| b.txs.iter())
+        .flat_map(|b| b.txs.clone())
         .filter(|t| t.tx.from == pk)
         .map(|t| match &t.tx.kind {
             TxKind::Transfer { amount, .. } => *amount,

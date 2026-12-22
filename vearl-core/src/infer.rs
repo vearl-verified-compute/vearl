@@ -22,6 +22,8 @@ pub const CHUNK: usize = 1024;
 pub const MAX_OPS: usize = 1 << 16;
 /// Largest tensor (values): keeps every index in 32 bits.
 pub const MAX_TENSOR: usize = 1 << 28;
+/// The same bound for a program of version 2: its tensors are hashed as they are computed and never held together (32,768 rows of 9,728 values fit).
+pub const MAX_TENSOR_V2: usize = 1 << 30;
 pub const LUT_LEN: usize = 1 << 16;
 
 pub type Res<T> = Result<T, String>;
@@ -70,6 +72,12 @@ pub enum Op {
     LastRow { x: u32 },
     /// out[t][c] = sat(x[t][c] + table[c]): a bias vector in the units of the output (`table` has one entry per column).
     Bias { x: u32, table: u32 },
+    /// (programs of version 2, docs/28) The whole attention as ONE operation: exactly `Scores`, then `Softmax`, then `Context` with the same arithmetic, without
+    /// ever committing to the T x T tensors between them. `q` is (T, heads*hd), `k` and `v` are (T, kv_heads*hd) (`v` is NOT transposed); out is (T, heads*hd).
+    /// A disputed cell is judged through the row of scores, the row of weights and the running sums of that cell (`Phase::AttnRoots`).
+    Attention { q: u32, k: u32, v: u32, heads: u32, kv_heads: u32, hd: u32, score: (u16, u8), soft: (u16, u8), ctx: (u16, u8), causal: bool },
+    /// (version 2) The last rows of `x`: as many as the job asks for (one for a single pass, one per generated token for a generation).
+    Tail { x: u32 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -109,7 +117,12 @@ impl Program {
     /// Multiply-accumulates of one execution on `t_in` tokens (the matrix products: linear layers, attention scores and context). It is
     /// what a job costs an executor, up to a small factor: the chain prices a job from it (`inferjob::floor_price`).
     pub fn macs_for(&self, t_in: usize) -> Res<u64> {
-        let sh = self.shapes_for(t_in)?;
+        self.macs_tail(t_in, 1)
+    }
+
+    /// `macs_for` with `tail` rows in the last operations (a generation of version 2 of `tail` tokens).
+    pub fn macs_tail(&self, t_in: usize, tail: usize) -> Res<u64> {
+        let sh = self.shapes_tail(t_in, tail)?;
         let mut total: u128 = 0;
         for (k, op) in self.ops.iter().enumerate() {
             let (r, c) = sh[k];
@@ -118,6 +131,8 @@ impl Program {
                 Op::MatMulT { a, .. } => (r as u128) * (c as u128) * (sh[*a as usize].1 as u128),
                 Op::Scores { hd, .. } => (r as u128) * (c as u128) * (*hd as u128),
                 Op::Context { p, .. } => (r as u128) * (c as u128) * (sh[*p as usize].1 as u128),
+                // every query against the keys it sees, twice (the scores and the context)
+                Op::Attention { causal, .. } => (c as u128) * 2 * if *causal { (r as u128) * (r as u128 + 1) / 2 } else { (r as u128) * (r as u128) },
                 _ => 0,
             };
         }
@@ -132,6 +147,82 @@ impl Program {
         self.mats[..mat].iter().map(|m| m.rows as usize).sum()
     }
 
+    /// Version of the program format: 2 when it uses `Attention` or `Tail`. A program is part of the id of its model, so the models of version 1 are untouched.
+    pub fn version(&self) -> u8 {
+        if self.ops.iter().any(|o| matches!(o, Op::Attention { .. } | Op::Tail { .. })) { 2 } else { 1 }
+    }
+
+    /// The same model in the format of version 2: every `Scores` + `Softmax` + `Transpose` + `Context` becomes one `Attention`, `LastRow` becomes `Tail`. The weights,
+    /// the tables and every remaining number are the ones of this program, so are the outputs (tests/infer_v2.rs); the arch hash, hence the id of the model, is new.
+    pub fn fused(&self) -> Res<Program> {
+        let n = self.ops.len();
+        let mut users = vec![vec![]; n];
+        for (k, op) in self.ops.iter().enumerate() {
+            for i in op_inputs(op) {
+                users[i].push(k);
+            }
+        }
+        let mut gone = vec![false; n];
+        let mut at: Vec<Option<Op>> = vec![None; n];
+        for (k, op) in self.ops.iter().enumerate() {
+            let Op::Context { p, vt, heads, kv_heads, hd, m, s } = op else { continue };
+            let (Op::Softmax { x, m: sm, s: ss, causal }, Op::Transpose { x: v }) = (&self.ops[*p as usize], &self.ops[*vt as usize]) else { return bad("this attention cannot be fused") };
+            let Op::Scores { q, k: key, heads: h2, kv_heads: kv2, hd: hd2, m: cm, s: cs } = &self.ops[*x as usize] else { return bad("this attention cannot be fused") };
+            if (h2, kv2, hd2) != (heads, kv_heads, hd) || users[*p as usize] != [k] || users[*vt as usize] != [k] || users[*x as usize] != [*p as usize] {
+                return bad("this attention cannot be fused");
+            }
+            for i in [*p, *vt, *x] {
+                gone[i as usize] = true;
+            }
+            at[k] = Some(Op::Attention { q: *q, k: *key, v: *v, heads: *heads, kv_heads: *kv_heads, hd: *hd, score: (*cm, *cs), soft: (*sm, *ss), ctx: (*m, *s), causal: *causal });
+        }
+        let mut map = vec![0u32; n];
+        let mut ops: Vec<Op> = vec![];
+        for (k, op) in self.ops.iter().enumerate() {
+            if gone[k] {
+                continue;
+            }
+            let mut o = at[k].take().unwrap_or_else(|| op.clone());
+            if let Op::LastRow { x } = o {
+                o = Op::Tail { x };
+            }
+            let f = |i: &mut u32| *i = map[*i as usize];
+            match &mut o {
+                Op::Linear { x, .. } | Op::Rms { x, .. } | Op::Rope { x, .. } | Op::Lut { x, .. } | Op::Bias { x, .. } | Op::Tail { x } => f(x),
+                Op::Mul { a, b, .. } | Op::Add { a, b, .. } => {
+                    f(a);
+                    f(b);
+                }
+                Op::Attention { q, k, v, .. } => {
+                    f(q);
+                    f(k);
+                    f(v);
+                }
+                Op::Embed { .. } | Op::EmbedT { .. } => {}
+                _ => return bad("an operation that a program of version 2 cannot have"),
+            }
+            map[k] = ops.len() as u32;
+            ops.push(o);
+        }
+        let p = Program { ops, mats: self.mats.clone(), tables: self.tables.clone() };
+        p.shapes_for(1)?;
+        Ok(p)
+    }
+
+    /// Version 2 and every attention causal: the rows of the earlier tokens never change when tokens are added, so a generation is ONE growing trace.
+    pub fn is_append_only(&self) -> bool {
+        self.version() == 2 && !self.ops.iter().any(|o| matches!(o, Op::Attention { causal: false, .. }))
+    }
+
+    /// For every operation of a version 2 program: does it have one row per token (false) or only the rows of the tail (true)?
+    pub fn in_tail(&self) -> Vec<bool> {
+        let mut t = vec![false; self.ops.len()];
+        for (k, op) in self.ops.iter().enumerate() {
+            t[k] = matches!(op, Op::Tail { .. }) || op_inputs(op).iter().any(|i| *i < k && t[*i]);
+        }
+        t
+    }
+
     /// Shape (rows, cols) of the output of every operation; refuses a program that reads an operation not yet computed,
     /// that mixes incompatible shapes or that exceeds the bounds.
     pub fn shapes(&self) -> Res<Vec<(usize, usize)>> {
@@ -140,6 +231,16 @@ impl Program {
 
     /// Like `shapes` for a job of `t_in` tokens (ignored when the first operation is a fixed `Input`).
     pub fn shapes_for(&self, t_in: usize) -> Res<Vec<(usize, usize)>> {
+        self.shapes_tail(t_in, 1)
+    }
+
+    /// `shapes_for` when the job reads the last `tail` rows (only a program of version 2 has an operation that depends on it).
+    pub fn shapes_tail(&self, t_in: usize, tail: usize) -> Res<Vec<(usize, usize)>> {
+        let v2 = self.version() == 2;
+        if tail == 0 || (v2 && tail > t_in) || (!v2 && tail != 1) {
+            return bad("the rows of the tail are not in the sequence");
+        }
+        let in_tail = if v2 { self.in_tail() } else { vec![] };
         if self.ops.is_empty() || self.ops.len() > MAX_OPS {
             return bad("a program has 1 to 65,536 operations");
         }
@@ -154,7 +255,36 @@ impl Program {
                 }
                 Ok(sh[i as usize])
             };
+            if v2 {
+                // a closed list: what the incremental engines and the dispute of version 2 know, nothing whose rows depend on the later tokens
+                match op {
+                    Op::Embed { .. } | Op::EmbedT { .. } | Op::Linear { .. } | Op::Rms { .. } | Op::Lut { .. } | Op::Mul { .. } | Op::Add { .. } | Op::Bias { .. } => {}
+                    Op::Rope { .. } | Op::Attention { .. } if !in_tail[k] => {} // these read the position of the token: not after the tail
+                    Op::Tail { x } if (*x as usize) < k && !in_tail[*x as usize] => {}
+                    _ => return bad("an operation that a program of version 2 cannot have (there)"),
+                }
+                let ins = op_inputs(op);
+                if !matches!(op, Op::Tail { .. }) && ins.iter().any(|i| *i < k && in_tail[*i] != in_tail[k]) {
+                    return bad("an operation mixes the rows of the tail with the rows of all the tokens");
+                }
+            }
             let s = match op {
+                Op::Attention { q, k: kx, v, heads, kv_heads, hd, score, soft, ctx, .. } => {
+                    let ((t, dq), (t2, dk), (t3, dv)) = (get(*q)?, get(*kx)?, get(*v)?);
+                    let (h, kv, d) = (*heads as usize, *kv_heads as usize, *hd as usize);
+                    let ok = |p: &(u16, u8)| p.0 <= 32767 && (1..=62).contains(&p.1);
+                    if h == 0 || kv == 0 || h % kv != 0 || d == 0 || d > int16::MAX_LEN || t != t2 || t != t3 || t > int16::MAX_LEN || dq != h * d || dk != kv * d || dv != dk || !ok(score) || !ok(soft) || !ok(ctx) {
+                        return bad("attention: shapes or parameters");
+                    }
+                    (t, h * d)
+                }
+                Op::Tail { x } => {
+                    let (r, c) = get(*x)?;
+                    if tail > r {
+                        return bad("the rows of the tail are not in the sequence");
+                    }
+                    (tail, c)
+                }
                 Op::Input { rows, cols } => {
                     if k != 0 {
                         return bad("only the first operation is the input");
@@ -275,7 +405,7 @@ impl Program {
                     sa
                 }
             };
-            if s.0 == 0 || s.1 == 0 || s.0.checked_mul(s.1).map_or(true, |n| n > MAX_TENSOR) {
+            if s.0 == 0 || s.1 == 0 || s.0.checked_mul(s.1).map_or(true, |n| n > if v2 { MAX_TENSOR_V2 } else { MAX_TENSOR }) {
                 return bad("an empty or oversized tensor");
             }
             sh.push(s);
@@ -333,6 +463,11 @@ pub trait Accel: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// (version 2) Sequences computed block by block on the card, with their keys and values kept there; `None`: not taken here, the CPU does it.
+    fn open_batch<'m>(&'m self, _model: &'m Model) -> Option<Box<dyn crate::stream::BatchEngine + 'm>> {
+        None
+    }
+
     /// Gives back what the card kept between two lean runs (the run before of a generation): called when the generation is over.
     fn release(&self) {}
 }
@@ -366,7 +501,7 @@ fn chunk_bytes(v: &[i16]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn chunk_leaf(c: usize, vals: &[i16]) -> Hash {
+pub(crate) fn chunk_leaf(c: usize, vals: &[i16]) -> Hash {
     leaf_hash(c as u64, &chunk_bytes(vals))
 }
 
@@ -464,6 +599,11 @@ impl Model {
         }
         #[cfg(not(feature = "gpu"))]
         bad("this build has no GPU support")
+    }
+
+    /// (version 2) The engine of the card this model is on, for several sequences at once; `None`: there is no card, or it does not take the program.
+    pub fn accel_batch(&self) -> Option<Box<dyn crate::stream::BatchEngine + '_>> {
+        self.accel.as_ref()?.open_batch(self)
     }
 
     /// Checks that the data is what the program says: sizes, ranges, table roots.
@@ -627,6 +767,106 @@ pub fn compute_cell(p: &Program, shapes: &[(usize, usize)], k: usize, cell: usiz
             let b = s.tensor(*vt as usize, (g * d + cc) * tk, tk)?;
             int16::matmul_cell(&a, &b, *m, *sh).map_err(ie)
         }
+        Op::Attention { .. } => {
+            let at = AttnCell::of(p, shapes, k, cell)?;
+            let r = at.rows(s)?;
+            at.finish(*r.2.last().expect("a query sees at least one key"))
+        }
+        Op::Tail { x } => {
+            let (xr, xc) = shapes[*x as usize];
+            Ok(s.tensor(*x as usize, (xr - rows + t) * xc + c, 1)?[0])
+        }
+    }
+}
+
+/// One output cell of an `Attention`: where its inputs are.
+pub struct AttnCell {
+    q: usize,
+    k: usize,
+    v: usize,
+    /// the first value of the query of this head in `q`
+    qo: usize,
+    /// columns of `k` and `v`, the first column of the key head, the column of the value
+    dk: usize,
+    kc: usize,
+    vc: usize,
+    hd: usize,
+    /// keys this query sees
+    pub seen: usize,
+    score: (u16, u8),
+    soft: (u16, u8),
+    ctx: (u16, u8),
+}
+
+impl AttnCell {
+    pub fn of(p: &Program, shapes: &[(usize, usize)], op: usize, cell: usize) -> Res<AttnCell> {
+        let Some(Op::Attention { q, k, v, heads, kv_heads, hd, score, soft, ctx, causal }) = p.ops.get(op) else { return bad("not an attention") };
+        let (rows, cols) = shapes[op];
+        if cell >= rows * cols {
+            return bad("cell out of the tensor");
+        }
+        let (i, c, d) = (cell / cols, cell % cols, *hd as usize);
+        let (h, cc) = (c / d, c % d);
+        let g = h / (*heads / *kv_heads) as usize;
+        Ok(AttnCell { q: *q as usize, k: *k as usize, v: *v as usize, qo: i * cols + h * d, dk: shapes[*k as usize].1, kc: g * d, vc: g * d + cc, hd: d, seen: if *causal { i + 1 } else { rows }, score: *score, soft: *soft, ctx: *ctx })
+    }
+
+    /// Score of key `j`: the rule of `Scores`.
+    fn score(&self, s: &mut dyn Source, j: usize) -> Res<i16> {
+        let a = s.tensor(self.q, self.qo, self.hd)?;
+        let b = s.tensor(self.k, j * self.dk + self.kc, self.hd)?;
+        int16::matmul_cell(&a, &b, self.score.0, self.score.1).map_err(ie)
+    }
+
+    /// The output from the last running sum: the rule of `Context`.
+    fn finish(&self, sum: i64) -> Res<i16> {
+        // |sum| <= 65,536 * 32,767^2 < 2^46 in an honest row; a forged one outside is nobody's right value
+        if sum.unsigned_abs() > (int16::MAX_LEN as u64) << 30 {
+            return bad("a sum that no row can give");
+        }
+        int16::scale_sat(sum, self.ctx.0, self.ctx.1).map_err(ie)
+    }
+
+    /// The three rows behind the cell: the scores, the weights, the running sums of weight times value (exact).
+    fn rows(&self, s: &mut dyn Source) -> Res<(Vec<i16>, Vec<i16>, Vec<i64>)> {
+        let scores = (0..self.seen).map(|j| self.score(s, j)).collect::<Res<Vec<i16>>>()?;
+        let weights = int16::softmax_row(&scores, self.soft.0, self.soft.1).map_err(ie)?;
+        let (mut acc, mut sums) = (0i64, Vec::with_capacity(self.seen));
+        for (j, w) in weights.iter().enumerate() {
+            let x = s.tensor(self.v, j * self.dk + self.vc, 1)?[0];
+            if x == i16::MIN {
+                return bad("activation outside [-32767, 32767]");
+            }
+            acc += *w as i64 * x as i64;
+            sums.push(acc);
+        }
+        Ok((scores, weights, sums))
+    }
+}
+
+/// The leaf of a chunk of one of the three rows behind an attention cell (`which`: 0 scores, 1 weights, 2 running sums), 64-bit values.
+fn row_leaf(which: u8, c: usize, vals: &[i64]) -> Hash {
+    let mut b = Vec::with_capacity(vals.len() * 8);
+    for v in vals {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    h("vearl/infer/attn-row/v1", &[&[which], &(c as u64).to_le_bytes(), &b])
+}
+
+/// The tree of one of the three rows behind an attention cell (what `Move::AttnRoots` commits to).
+pub fn attention_row_tree(which: u8, vals: &[i64]) -> MerkleTree {
+    MerkleTree::new(vals.chunks(CHUNK).enumerate().map(|(c, v)| row_leaf(which, c, v)).collect())
+}
+
+/// The tensors an operation reads.
+pub(crate) fn op_inputs(op: &Op) -> Vec<usize> {
+    match op {
+        Op::EmbedT { .. } | Op::Embed { .. } | Op::Input { .. } => vec![],
+        Op::Linear { x, .. } | Op::Rms { x, .. } | Op::Rope { x, .. } | Op::Softmax { x, .. } | Op::Lut { x, .. } | Op::Bias { x, .. } | Op::Transpose { x } | Op::LastRow { x } | Op::Tail { x } => vec![*x as usize],
+        Op::Mul { a, b, .. } | Op::Add { a, b, .. } | Op::MatMulT { a, b, .. } => vec![*a as usize, *b as usize],
+        Op::Scores { q, k, .. } => vec![*q as usize, *k as usize],
+        Op::Context { p, vt, .. } => vec![*p as usize, *vt as usize],
+        Op::Attention { q, k, v, .. } => vec![*q as usize, *k as usize, *v as usize],
     }
 }
 
@@ -765,8 +1005,8 @@ pub fn run_lean_traced(model: &Model, tokens: &[u32], retain: bool) -> Res<Optio
         return Ok(None);
     }
     let Some(acc) = model.accel.as_ref() else { return Ok(None) };
-    if !matches!(model.program.ops[0], Op::Embed { .. } | Op::EmbedT { .. }) {
-        return Ok(None);
+    if !matches!(model.program.ops[0], Op::Embed { .. } | Op::EmbedT { .. }) || model.program.version() == 2 {
+        return Ok(None); // (a program of version 2 runs in the engine of stream.rs)
     }
     let shapes = model.program.shapes_for(tokens.len())?;
     if tokens.iter().any(|x| *x as usize >= model.program.vocab()) {
@@ -808,6 +1048,10 @@ fn run_input_core(model: &Model, input: &Input, tamper: Tamper, prev: Option<&Pr
 
 /// `run_input_core` that also returns the Merkle roots of the tensors when the card hashed them.
 fn run_input_core_t(model: &Model, input: &Input, mut tamper: Tamper, prev: Option<&Prev>) -> Res<(Vec<Vec<i16>>, Option<Vec<Hash>>)> {
+    if model.program.version() == 2 {
+        let Input::Tokens(t) = input else { return bad("the input is not the kind the first operation reads") };
+        return crate::stream::run_all_tensors(model, t, 1, tamper).map(|t| (t, None));
+    }
     let shapes = model.program.shapes_for(match input {
         Input::Tokens(t) => t.len(),
         Input::Tensor(_) => 0,
@@ -862,7 +1106,7 @@ fn run_input_core_t(model: &Model, input: &Input, mut tamper: Tamper, prev: Opti
         });
         let mut out = match accelerated {
             Some(r) => r?,
-            None => compute_op(model, &shapes, k, &tensors, tokens, old)?,
+            None => compute_op(model, &shapes, k, &tensors, tokens, old, 0)?,
         };
         if dbg {
             let name = format!("{:?}", model.program.ops[k]);
@@ -889,7 +1133,7 @@ fn run_input_core_t(model: &Model, input: &Input, mut tamper: Tamper, prev: Opti
 /// Fills a tensor of `total` values in parallel: `f(first_cell, block)` computes one unit of `unit` consecutive cells.
 /// Like `par_units`; `prefix` = values that are already known for the first cells of the tensor (the rows of the earlier tokens): they are copied,
 /// and only the units from the one that holds the first unknown cell on are computed (a unit that straddles the boundary is computed whole).
-fn par_units_from(total: usize, unit: usize, prefix: Option<&[i16]>, f: &(dyn Fn(usize, &mut [i16]) -> Res<()> + Sync)) -> Res<Vec<i16>> {
+pub(crate) fn par_units_from(total: usize, unit: usize, prefix: Option<&[i16]>, f: &(dyn Fn(usize, &mut [i16]) -> Res<()> + Sync)) -> Res<Vec<i16>> {
     let mut out = vec![0i16; total];
     let first_unit = match prefix {
         Some(p) => {
@@ -941,7 +1185,8 @@ fn no_min(v: &[i16]) -> Res<()> {
 }
 
 /// The whole output of operation `k`, computed with the same arithmetic as `compute_cell` (a test compares them cell by cell).
-fn compute_op(model: &Model, shapes: &[(usize, usize)], k: usize, tensors: &[Vec<i16>], tokens: &[u32], old: Option<(&[i16], (usize, usize))>) -> Res<Vec<i16>> {
+/// `pos0`: the position of the first row (a block of the rows of a longer sequence): only `Rope` depends on it.
+pub(crate) fn compute_op(model: &Model, shapes: &[(usize, usize)], k: usize, tensors: &[Vec<i16>], tokens: &[u32], old: Option<(&[i16], (usize, usize))>, pos0: usize) -> Res<Vec<i16>> {
     let (rows, cols) = shapes[k];
     let total = rows * cols;
     let ten = |i: u32| &tensors[i as usize];
@@ -1035,7 +1280,8 @@ fn compute_op(model: &Model, shapes: &[(usize, usize)], k: usize, tensors: &[Vec
                     }
                     return Ok(());
                 }
-                blk.copy_from_slice(&int16::rope_head(&xt[first..first + hd], &ct[t * half..(t + 1) * half], &st[t * half..(t + 1) * half]).map_err(ie)?);
+                let p = pos0 + t;
+                blk.copy_from_slice(&int16::rope_head(&xt[first..first + hd], &ct[p * half..(p + 1) * half], &st[p * half..(p + 1) * half]).map_err(ie)?);
                 Ok(())
             })
         }
@@ -1170,6 +1416,7 @@ fn compute_op(model: &Model, shapes: &[(usize, usize)], k: usize, tensors: &[Vec
                 Ok(())
             })
         }
+        Op::Attention { .. } | Op::Tail { .. } => bad("an operation of version 2 is computed by the incremental engine"),
     }
 }
 
@@ -1230,6 +1477,14 @@ impl Trace {
 
 // ------------------------------------------------------------------ what a party opens
 
+/// A chunk of one of the rows behind an attention cell (64-bit values).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RowChunk {
+    pub index: u32,
+    pub vals: Vec<i64>,
+    pub path: Vec<Hash>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ChunkOpen {
     pub index: u32,
@@ -1246,6 +1501,10 @@ pub enum Opening {
     Weight { mat: u32, row: u32, m: u16, s: u8, data: Vec<i8>, path: Vec<Hash> },
     /// Entries of a side table, against the table root of the program.
     Table { id: u32, chunks: Vec<ChunkOpen> },
+    /// (version 2) Values of one of the rows behind the disputed attention cell, against the roots announced in the dispute.
+    Row { which: u8, chunks: Vec<RowChunk> },
+    /// (version 2) The whole row of scores behind the disputed attention cell (the judge hashes it again: no path).
+    Scores(Vec<i16>),
 }
 
 /// The openings a judge needs for one cell, in the order `compute_cell` reads them.
@@ -1268,6 +1527,16 @@ fn read_span(chunks: &[ChunkOpen], root: &Hash, total: usize, lo: usize, len: us
         out.extend_from_slice(&ch.vals[from..to]);
     }
     Ok(out)
+}
+
+/// Entry `i` of a row behind an attention cell, from an opened chunk.
+fn read_row(chunks: &[RowChunk], root: &Hash, which: u8, total: usize, i: usize) -> Res<i64> {
+    let ci = i / CHUNK;
+    let [ch] = chunks else { return bad("one chunk was expected") };
+    if i >= total || ch.index as usize != ci || ch.vals.len() != chunk_len(total, ci) || !verify_proof(root, row_leaf(which, ci, &ch.vals), ci, &ch.path, depth_for(n_chunks(total))) {
+        return bad("a chunk does not match the agreed row");
+    }
+    Ok(ch.vals[i % CHUNK])
 }
 
 /// The judge's view: reads only what the openings prove.
@@ -1469,7 +1738,7 @@ pub enum Loser {
 }
 
 /// What the chain knows about the job.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ctx {
     pub program: Program,
     pub shapes: Vec<(usize, usize)>,
@@ -1485,6 +1754,8 @@ pub struct Ctx {
     /// How the tokens are picked (None = greedy) and the seed of the draws (the job id).
     pub sampling: Option<Sampling>,
     pub seed: Hash,
+    /// Rows of the tail of the trace in dispute (programs of version 2; 1 otherwise).
+    pub tail: usize,
 }
 
 impl Ctx {
@@ -1496,7 +1767,7 @@ impl Ctx {
         if !matches!(program.ops[0], Op::Input { .. }) {
             return bad("this program reads tokens");
         }
-        Ok(Ctx { program, shapes, weights_root, input_root: Some(tensor_root(input)), tokens: vec![], gen: 0, eos: None, sampling: None, seed: [0u8; 32] })
+        Ok(Ctx { program, shapes, weights_root, input_root: Some(tensor_root(input)), tokens: vec![], gen: 0, eos: None, sampling: None, seed: [0u8; 32], tail: 1 })
     }
 
     /// A job whose input is a list of token ids.
@@ -1508,7 +1779,7 @@ impl Ctx {
         if tokens.iter().any(|t| *t as usize >= program.vocab()) {
             return bad("a token is not in the vocabulary");
         }
-        Ok(Ctx { program, shapes, weights_root, input_root: None, tokens, gen: 0, eos: None, sampling: None, seed: [0u8; 32] })
+        Ok(Ctx { program, shapes, weights_root, input_root: None, tokens, gen: 0, eos: None, sampling: None, seed: [0u8; 32], tail: 1 })
     }
 
     /// The tokens are drawn (not the argmax) with this sampler and seed.
@@ -1530,7 +1801,15 @@ impl Ctx {
             return bad("the stop token is not in the vocabulary");
         }
         // every step must be a valid program run on its input: the longest one bounds them all
-        self.program.shapes_for(self.tokens.len() + gen as usize - 1)?;
+        if self.program.version() == 2 {
+            // ONE trace for the whole generation: the rows of the tail are the logits of the generated tokens
+            let sh = self.program.shapes_tail(self.tokens.len() + gen as usize - 1, gen as usize)?;
+            if !self.program.is_append_only() || sh[sh.len() - 1] != (gen as usize, self.program.vocab()) {
+                return bad("this program does not generate: its last operation must be the logits of the tail, and its attention causal");
+            }
+        } else {
+            self.program.shapes_for(self.tokens.len() + gen as usize - 1)?;
+        }
         self.gen = gen;
         self.eos = eos;
         Ok(self)
@@ -1539,7 +1818,7 @@ impl Ctx {
 
 /// A walk down a Merkle tree on which two parties disagree: at each round both post the two children of the current node, and the
 /// walk continues into the left child if the left children differ, into the right one otherwise.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Descent {
     pub level: usize,
     pub index: usize,
@@ -1598,7 +1877,7 @@ impl Descent {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Phase {
     /// Generation job: each party reveals what its root commits to (the tokens and the root of its steps).
     GenReveal { a: Option<GenClaim>, b: Option<GenClaim> },
@@ -1612,6 +1891,16 @@ pub enum Phase {
     Chunk { op: usize, chunk: usize, a_leaf: Hash, b_leaf: Hash, a: Option<Vec<i16>>, b: Option<Vec<i16>> },
     Judge { op: usize, cell: usize, a_val: i16, b_val: i16 },
     Done(Loser),
+    /// (version 2) A generation whose claims differ first at token `step`: each party posts the trace root of the program on the prompt and the tokens before it
+    /// (which both agree on), with a tail of one row: the logits that token comes from.
+    PrefixRoots { step: usize, a: Option<Hash>, b: Option<Hash> },
+    /// (version 2) The parties disagree on one cell of an attention: each posts the roots of the three rows behind it (scores, weights, running sums).
+    AttnRoots { op: usize, cell: usize, a_val: i16, b_val: i16, a: Option<[Hash; 3]>, b: Option<[Hash; 3]> },
+    /// (version 2) Walk down the first of the three rows that differs; `rows` = the roots posted by A and by B (the same before `which`).
+    AttnRow { op: usize, cell: usize, which: u8, rows: [[Hash; 3]; 2], descent: Descent },
+    AttnChunk { op: usize, cell: usize, which: u8, rows: [[Hash; 3]; 2], chunk: usize, a_leaf: Hash, b_leaf: Hash, a: Option<Vec<i64>>, b: Option<Vec<i64>> },
+    /// (version 2) One entry of a row (`which` 0 to 2) or the final rounding (`which` 3) is judged. `before`: the running sum just before, when it is in the same chunk.
+    AttnJudge { op: usize, cell: usize, which: u8, rows: [[Hash; 3]; 2], j: usize, before: Option<i64>, a_val: i64, b_val: i64 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1624,9 +1913,15 @@ pub enum Move {
     TensorRoot(Hash),
     Chunk(Vec<i16>),
     Evidence(Evidence),
+    /// (version 2) `Phase::PrefixRoots`.
+    PrefixRoot(Hash),
+    /// (version 2) `Phase::AttnRoots`.
+    AttnRoots([Hash; 3]),
+    /// (version 2) `Phase::AttnChunk`.
+    RowChunk(Vec<i64>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Dispute {
     pub ctx: Ctx,
     pub a_root: Hash,
@@ -1634,6 +1929,23 @@ pub struct Dispute {
     pub phase: Phase,
     /// (generation) the two revealed claims, once both parties made their move.
     pub claims: Option<(GenClaim, GenClaim)>,
+    /// (version 2) Where the game can go back to: one entry per statement that no earlier commitment binds, see `Checkpoint`.
+    stack: Vec<Checkpoint>,
+}
+
+/// Every move of version 1 is checked against the root its side published: any member of a group may make it, none can harm the others. Two statements of version 2 are
+/// not bound by that root (`PrefixRoot`, `AttnRoots`), so a member could post a wrong one to make its own side lose. The one who posts such a statement answers for it
+/// alone: if the game that follows is lost, that member is put out (`blame`) and the game goes back here for the others (`rewind`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Checkpoint {
+    phase: Phase,
+    n_tokens: usize,
+    gen: u32,
+    eos: Option<u32>,
+    tail: usize,
+    a_root: Hash,
+    b_root: Hash,
+    by: [Option<PubKey>; 2],
 }
 
 fn who_is_nonzero(a: &Hash, b: &Hash) -> Loser {
@@ -1651,10 +1963,10 @@ impl Dispute {
             if a_root == b_root {
                 return bad("nothing to dispute: the roots are equal");
             }
-            return Ok(Dispute { ctx, a_root, b_root, phase: Phase::GenReveal { a: None, b: None }, claims: None });
+            return Ok(Dispute { ctx, a_root, b_root, phase: Phase::GenReveal { a: None, b: None }, claims: None, stack: vec![] });
         }
         let d = Descent::new(depth_for(ctx.program.ops.len()), a_root, b_root)?;
-        let mut me = Dispute { ctx, a_root, b_root, phase: Phase::Trace(d.clone()), claims: None };
+        let mut me = Dispute { ctx, a_root, b_root, phase: Phase::Trace(d.clone()), claims: None, stack: vec![] };
         if d.is_leaf() {
             me.phase = me.at_trace_leaf(&d);
         }
@@ -1678,7 +1990,11 @@ impl Dispute {
             Phase::TensorRoots { a, b, .. } => both(a.is_some(), b.is_some()),
             Phase::Chunk { a, b, .. } => both(a.is_some(), b.is_some()),
             // anyone may provide the evidence; only the party that is right gains from it
-            Phase::Judge { .. } => vec![Party::A, Party::B],
+            Phase::Judge { .. } | Phase::AttnJudge { .. } => vec![Party::A, Party::B],
+            Phase::PrefixRoots { a, b, .. } => both(a.is_some(), b.is_some()),
+            Phase::AttnRoots { a, b, .. } => both(a.is_some(), b.is_some()),
+            Phase::AttnRow { descent: d, .. } => both(d.has_posted(Party::A), d.has_posted(Party::B)),
+            Phase::AttnChunk { a, b, .. } => both(a.is_some(), b.is_some()),
             Phase::Done(_) => vec![],
         }
     }
@@ -1717,6 +2033,14 @@ impl Dispute {
     /// Both claims are revealed and valid.
     fn after_claims(&mut self, a: GenClaim, b: GenClaim) -> Res<Phase> {
         self.claims = Some((a.clone(), b.clone()));
+        if self.ctx.program.version() == 2 {
+            if let Some(step) = self.first_token_difference() {
+                return Ok(Phase::PrefixRoots { step, a: None, b: None });
+            }
+            // the same tokens, so the same single run: its two trace roots differ (the generation roots do)
+            let n = a.tokens.len();
+            return self.reroot(&a.tokens[..n - 1], n, a.steps_root, b.steps_root);
+        }
         if a.steps_root == b.steps_root {
             // same steps, different tokens: one of them is not the argmax of the logits of the first step they differ at
             let i = self.first_token_difference().ok_or("the two claims are the same")?;
@@ -1727,6 +2051,70 @@ impl Dispute {
             return self.at_steps_leaf(d.index, d.a, d.b);
         }
         Ok(Phase::Steps(d))
+    }
+
+    /// The rest of the dispute is the one of an ordinary job: the program on the prompt and `extra`, with `tail` rows in its tail.
+    fn reroot(&mut self, extra: &[u32], tail: usize, a: Hash, b: Hash) -> Res<Phase> {
+        self.ctx.tokens.extend_from_slice(extra);
+        self.ctx.shapes = self.ctx.program.shapes_tail(self.ctx.tokens.len(), tail)?;
+        self.ctx.tail = tail;
+        self.ctx.gen = 0;
+        self.ctx.eos = None;
+        self.a_root = a;
+        self.b_root = b;
+        let d = Descent::new(depth_for(self.ctx.program.ops.len()), a, b)?;
+        Ok(if d.is_leaf() { self.at_trace_leaf(&d) } else { Phase::Trace(d) })
+    }
+
+    fn attn_chunk_phase(&self, op: usize, cell: usize, which: u8, rows: [[Hash; 3]; 2], chunk: usize, a_leaf: Hash, b_leaf: Hash) -> Res<Phase> {
+        if chunk >= n_chunks(AttnCell::of(&self.ctx.program, &self.ctx.shapes, op, cell)?.seen) {
+            return Ok(Phase::Done(who_is_nonzero(&a_leaf, &b_leaf)));
+        }
+        Ok(Phase::AttnChunk { op, cell, which, rows, chunk, a_leaf, b_leaf, a: None, b: None })
+    }
+
+    /// The right value of the entry in dispute, from what the evidence proves against the rows both parties agree on.
+    #[allow(clippy::too_many_arguments)]
+    fn judge_attn(&self, op: usize, cell: usize, which: u8, rows: &[[Hash; 3]; 2], j: usize, before: Option<i64>, ev: &Evidence) -> Res<i64> {
+        let at = AttnCell::of(&self.ctx.program, &self.ctx.shapes, op, cell)?;
+        let mut src = Judged { ctx: &self.ctx, a_root: self.a_root, b_root: self.b_root, k: op, ev: ev.0.iter() };
+        let row = |o: Option<&Opening>, w: u8, i: usize| -> Res<i64> {
+            match o {
+                Some(Opening::Row { which: x, chunks }) if *x == w => {
+                    // the entries before the first one that differs are the same in the two trees: a path in either proves them (each party has the paths of its own)
+                    read_row(chunks, &rows[0][w as usize], w, at.seen, i).or_else(|_| read_row(chunks, &rows[1][w as usize], w, at.seen, i))
+                },
+                _ => bad("an opening of a row was expected"),
+            }
+        };
+        let truth = match which {
+            0 => at.score(&mut src, j)? as i64,
+            1 => {
+                let Some(Opening::Scores(v)) = src.ev.next() else { return bad("the row of scores was expected") };
+                if v.len() != at.seen || attention_row_tree(0, &v.iter().map(|x| *x as i64).collect::<Vec<_>>()).root() != rows[0][0] {
+                    return bad("this is not the agreed row of scores");
+                }
+                int16::softmax_row(v, at.soft.0, at.soft.1).map_err(ie)?[j] as i64
+            }
+            2 => {
+                let w = row(src.ev.next(), 1, j)?;
+                let p = match (j, before) {
+                    (0, _) => 0,
+                    (_, Some(p)) => p,
+                    _ => row(src.ev.next(), 2, j - 1)?,
+                };
+                let v = src.tensor(at.v, j * at.dk + at.vc, 1)?[0];
+                if v == i16::MIN {
+                    return bad("activation outside [-32767, 32767]");
+                }
+                w.checked_mul(v as i64).and_then(|x| x.checked_add(p)).ok_or("a sum that no row can give")?
+            }
+            _ => at.finish(row(src.ev.next(), 2, at.seen - 1)?)? as i64,
+        };
+        if src.ev.next().is_some() {
+            return bad("the evidence holds openings that were not needed");
+        }
+        Ok(truth)
     }
 
     /// The walk down the steps ended: step `j` is the first whose trace root differs.
@@ -1759,7 +2147,46 @@ impl Dispute {
         Ok(if d.is_leaf() { self.at_trace_leaf(&d) } else { Phase::Trace(d) })
     }
 
+    /// Who made the last statement that `p` answers for alone and that the current game rests on; `None`: the whole side answers.
+    pub fn blame(&self, p: Party) -> Option<PubKey> {
+        self.stack.iter().rev().find_map(|c| c.by[p as usize])
+    }
+
+    /// Goes back to before the first statement of one of the members `out`.
+    pub fn rewind(&mut self, out: &[PubKey]) -> Res<()> {
+        let i = self.stack.iter().position(|c| c.by.iter().flatten().any(|w| out.contains(w))).ok_or("nothing to go back to")?;
+        self.stack.truncate(i + 1);
+        let c = &mut self.stack[i];
+        c.by = [None, None];
+        self.phase = c.phase.clone();
+        (self.a_root, self.b_root) = (c.a_root, c.b_root);
+        self.ctx.tokens.truncate(c.n_tokens);
+        (self.ctx.gen, self.ctx.eos, self.ctx.tail) = (c.gen, c.eos, c.tail);
+        self.ctx.shapes = self.ctx.program.shapes_tail(self.ctx.tokens.len(), self.ctx.tail)?;
+        Ok(())
+    }
+
     pub fn mv(&mut self, p: Party, m: Move) -> Res<()> {
+        self.mv_by(p, &[0u8; 32], m)
+    }
+
+    /// A move of side `p` made by the member `who`.
+    pub fn mv_by(&mut self, p: Party, who: &PubKey, m: Move) -> Res<()> {
+        let unbound = matches!(m, Move::PrefixRoot(_) | Move::AttnRoots(_));
+        self.play(p, m)?;
+        if unbound {
+            if let Some(c) = self.stack.last_mut() {
+                c.by[p as usize] = Some(*who);
+            }
+        }
+        if matches!(self.phase, Phase::PrefixRoots { a: None, b: None, .. } | Phase::AttnRoots { a: None, b: None, .. }) {
+            let c = &self.ctx;
+            self.stack.push(Checkpoint { phase: self.phase.clone(), n_tokens: c.tokens.len(), gen: c.gen, eos: c.eos, tail: c.tail, a_root: self.a_root, b_root: self.b_root, by: [None, None] });
+        }
+        Ok(())
+    }
+
+    fn play(&mut self, p: Party, m: Move) -> Res<()> {
         let next = match (self.phase.clone(), m) {
             (Phase::GenReveal { mut a, mut b }, Move::Gen(claim)) => {
                 let root = if p == Party::A { self.a_root } else { self.b_root };
@@ -1791,8 +2218,11 @@ impl Dispute {
             }
             (Phase::Argmax { step }, Move::Argmax { leaf, path, row }) => {
                 let (ca, cb) = self.claims.clone().ok_or("the claims are not known")?;
-                // the two trees of steps are the same up to this step but may differ after it: each side can only prove the step against its own tree
-                if ![&ca, &cb].iter().any(|c| verify_proof(&c.steps_root, leaf, step, &path, depth_for(self.ctx.gen as usize))) {
+                // (version 2: both parties posted the same root for the run this token comes from)
+                // Version 1: the two trees of steps are the same up to this step, but they may differ after it. Each side can only prove the step against its own tree, so either one is
+                // good; with the tree of side A alone, a liar on side A left the honest side without any answer, and both lost by default (found by `tests/duel_property.rs`).
+                let known = if self.ctx.program.version() == 2 { path.is_empty() && self.a_root == self.b_root && leaf == self.a_root } else { [&ca, &cb].iter().any(|c| verify_proof(&c.steps_root, leaf, step, &path, depth_for(self.ctx.gen as usize))) };
+                if !known {
                     return bad("that is not the trace root of this step");
                 }
                 let (toks, shapes) = self.ctx.at_step(&ca.tokens[..step])?;
@@ -1863,7 +2293,12 @@ impl Dispute {
                 match (&a, &b) {
                     (Some(va), Some(vb)) => {
                         let pos = va.iter().zip(vb).position(|(x, y)| x != y).ok_or_else(|| "the two chunks are equal".to_string())?;
-                        Phase::Judge { op, cell: chunk * CHUNK + pos, a_val: va[pos], b_val: vb[pos] }
+                        let (cell, a_val, b_val) = (chunk * CHUNK + pos, va[pos], vb[pos]);
+                        if matches!(self.ctx.program.ops[op], Op::Attention { .. }) {
+                            Phase::AttnRoots { op, cell, a_val, b_val, a: None, b: None }
+                        } else {
+                            Phase::Judge { op, cell, a_val, b_val }
+                        }
                     }
                     _ => Phase::Chunk { op, chunk, a_leaf, b_leaf, a, b },
                 }
@@ -1874,6 +2309,82 @@ impl Dispute {
                 if src.ev.next().is_some() {
                     return bad("the evidence holds openings that were not needed");
                 }
+                Phase::Done(match (a_val != truth, b_val != truth) {
+                    (true, true) => Loser::Both,
+                    (true, false) => Loser::A,
+                    (false, true) => Loser::B,
+                    (false, false) => return bad("both values are right: nothing to judge"),
+                })
+            }
+            (Phase::PrefixRoots { step, mut a, mut b }, Move::PrefixRoot(root)) => {
+                let slot = if p == Party::A { &mut a } else { &mut b };
+                if slot.is_some() {
+                    return bad("this party already moved");
+                }
+                *slot = Some(root);
+                match (a, b) {
+                    (Some(ra), Some(rb)) if ra == rb => {
+                        // the same run: its logits say which token is right
+                        (self.a_root, self.b_root) = (ra, rb);
+                        Phase::Argmax { step }
+                    }
+                    (Some(ra), Some(rb)) => {
+                        let common = self.claims.as_ref().ok_or("the claims are not known")?.0.tokens[..step].to_vec();
+                        self.reroot(&common, 1, ra, rb)?
+                    }
+                    (a, b) => Phase::PrefixRoots { step, a, b },
+                }
+            }
+            (Phase::AttnRoots { op, cell, a_val, b_val, mut a, mut b }, Move::AttnRoots(roots)) => {
+                let slot = if p == Party::A { &mut a } else { &mut b };
+                if slot.is_some() {
+                    return bad("this party already moved");
+                }
+                *slot = Some(roots);
+                match (a, b) {
+                    (Some(ra), Some(rb)) => match (0..3).find(|i| ra[*i] != rb[*i]) {
+                        None => Phase::AttnJudge { op, cell, which: 3, rows: [ra, rb], j: 0, before: None, a_val: a_val as i64, b_val: b_val as i64 },
+                        Some(w) => {
+                            let seen = AttnCell::of(&self.ctx.program, &self.ctx.shapes, op, cell)?.seen;
+                            let d = Descent::new(depth_for(n_chunks(seen)), ra[w], rb[w])?;
+                            if d.is_leaf() {
+                                self.attn_chunk_phase(op, cell, w as u8, [ra, rb], 0, d.a, d.b)?
+                            } else {
+                                Phase::AttnRow { op, cell, which: w as u8, rows: [ra, rb], descent: d }
+                            }
+                        }
+                    },
+                    (a, b) => Phase::AttnRoots { op, cell, a_val, b_val, a, b },
+                }
+            }
+            (Phase::AttnRow { op, cell, which, rows, mut descent }, Move::Children(l, r)) => {
+                descent.post(p, l, r)?;
+                if descent.is_leaf() {
+                    self.attn_chunk_phase(op, cell, which, rows, descent.index, descent.a, descent.b)?
+                } else {
+                    Phase::AttnRow { op, cell, which, rows, descent }
+                }
+            }
+            (Phase::AttnChunk { op, cell, which, rows, chunk, a_leaf, b_leaf, mut a, mut b }, Move::RowChunk(vals)) => {
+                let seen = AttnCell::of(&self.ctx.program, &self.ctx.shapes, op, cell)?.seen;
+                let (mine, slot) = if p == Party::A { (a_leaf, &mut a) } else { (b_leaf, &mut b) };
+                if slot.is_some() {
+                    return bad("this party already moved");
+                }
+                if vals.len() != chunk_len(seen, chunk) || row_leaf(which, chunk, &vals) != mine {
+                    return bad("this chunk is not the leaf the party committed");
+                }
+                *slot = Some(vals);
+                match (&a, &b) {
+                    (Some(va), Some(vb)) => {
+                        let pos = va.iter().zip(vb).position(|(x, y)| x != y).ok_or_else(|| "the two chunks are equal".to_string())?;
+                        Phase::AttnJudge { op, cell, which, rows, j: chunk * CHUNK + pos, before: pos.checked_sub(1).map(|i| va[i]), a_val: va[pos], b_val: vb[pos] }
+                    }
+                    _ => Phase::AttnChunk { op, cell, which, rows, chunk, a_leaf, b_leaf, a, b },
+                }
+            }
+            (Phase::AttnJudge { op, cell, which, rows, j, before, a_val, b_val }, Move::Evidence(ev)) => {
+                let truth = self.judge_attn(op, cell, which, &rows, j, before, &ev)?;
                 Phase::Done(match (a_val != truth, b_val != truth) {
                     (true, true) => Loser::Both,
                     (true, false) => Loser::A,
@@ -1904,10 +2415,17 @@ pub struct Prover {
     span_trees: Mutex<Vec<(usize, Arc<MerkleTree>)>>,
     /// Set for a lean run (`run_lean_traced`): which tensors of `trace` are held (the others are empty and are computed again when somebody needs them).
     held: Option<Vec<bool>>,
+    /// Rows of the tail (version 2; 1 otherwise), and the wrong value of a test cheater of version 2.
+    tail: usize,
+    cheat2: crate::stream::Cheat,
 }
 
 /// The trace of the job that was computed again most recently, for all the lean provers of the process: at most one at a time (a trace is gigabytes), keyed by its root.
-static RECOMPUTED: Mutex<Option<(Hash, Arc<Vec<Vec<i16>>>, std::time::Instant)>> = Mutex::new(None);
+/// (version 2: only the tensors a move needs are kept, `Vec<bool>` says which; version 1: all of them.)
+#[allow(clippy::type_complexity)]
+static RECOMPUTED: Mutex<Vec<(Hash, Vec<bool>, Arc<Vec<Vec<i16>>>, std::time::Instant)>> = Mutex::new(vec![]);
+/// Recomputed traces of version 2 kept at the same time (they hold a few tensors each); one of version 1 is alone.
+const RECOMPUTED_MAX: usize = 2;
 /// How long a recomputed trace stays in memory after its last use (audit 2026-12-21, B3: after a dispute it held gigabytes for ever).
 const RECOMPUTED_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -1983,7 +2501,7 @@ impl Source for Recording<'_> {
     fn tensor(&mut self, src: usize, lo: usize, len: usize) -> Res<Vec<i16>> {
         let v = self.direct.tensor(src, lo, len)?;
         let full = &self.direct.tensors[src];
-        let tree = tensor_tree(full);
+        let tree = self.pr.span_tree(src, full);
         let trace_path = if src == 0 && self.pr.tensor_input { vec![] } else { self.pr.trace.tree.proof(src) };
         self.out.push(Opening::Tensor { src: src as u32, tensor_root: self.pr.trace.roots[src], trace_path, chunks: self.pr.chunk_opens(&tree, full, lo, len) });
         Ok(v)
@@ -2005,12 +2523,12 @@ impl Source for Recording<'_> {
 impl Prover {
     /// An executor whose job has a fixed input tensor (copies the model and builds the weights tree: for tests and small models).
     pub fn new(model: &Model, tensors: Vec<Vec<i16>>) -> Prover {
-        Prover { model: Arc::new(model.clone()), trace: Trace::new(tensors), weights: Arc::new(model.weights_tree()), tokens: vec![], tensor_input: true, gen: None, span_trees: Mutex::new(vec![]), held: None }
+        Prover { model: Arc::new(model.clone()), trace: Trace::new(tensors), weights: Arc::new(model.weights_tree()), tokens: vec![], tensor_input: true, gen: None, span_trees: Mutex::new(vec![]), held: None, tail: 1, cheat2: None }
     }
 
     /// An executor whose job is a list of tokens (copies the model: for tests and small models).
     pub fn with_tokens(model: &Model, tensors: Vec<Vec<i16>>, tokens: Vec<u32>) -> Prover {
-        Prover { model: Arc::new(model.clone()), trace: Trace::new(tensors), weights: Arc::new(model.weights_tree()), tokens, tensor_input: false, gen: None, span_trees: Mutex::new(vec![]), held: None }
+        Prover { model: Arc::new(model.clone()), trace: Trace::new(tensors), weights: Arc::new(model.weights_tree()), tokens, tensor_input: false, gen: None, span_trees: Mutex::new(vec![]), held: None, tail: 1, cheat2: None }
     }
 
     /// A worker that keeps its model and the Merkle tree of its weights in memory and answers many jobs with them.
@@ -2025,7 +2543,7 @@ impl Prover {
             Some(r) => Trace::from_roots(tensors, r),
             None => Trace::new(tensors),
         };
-        Prover { model, trace, weights, tokens, tensor_input, gen: None, span_trees: Mutex::new(vec![]), held: None }
+        Prover { model, trace, weights, tokens, tensor_input, gen: None, span_trees: Mutex::new(vec![]), held: None, tail: 1, cheat2: None }
     }
 
     /// A prover of a lean run (`run_lean_traced`): holds the output and the roots; the rest of the trace is computed again, and checked against the roots, if a dispute or a
@@ -2037,20 +2555,31 @@ impl Prover {
     }
 
     /// Every tensor of the trace: what the prover holds, or (lean run) the whole program computed again and compared with the roots it committed to.
-    fn tensors(&self) -> Res<Tensors<'_>> {
-        if self.held.is_none() {
+    /// `need`: the operations whose tensors the caller reads (a run of version 2 gives back only those: its whole trace can be a hundred gigabytes).
+    fn tensors(&self, need: &[usize]) -> Res<Tensors<'_>> {
+        if self.held.as_ref().map_or(true, |h| need.iter().all(|k| h[*k])) {
             return Ok(Tensors::Own(&self.trace.tensors));
         }
+        let v2 = self.model.program.version() == 2;
         let key = self.trace.root();
-        let mut slot = RECOMPUTED.relock();
-        if let Some((k, t, used)) = slot.as_mut() {
-            if *k == key {
-                *used = std::time::Instant::now();
-                return Ok(Tensors::Again(t.clone()));
-            }
+        let mut slots = RECOMPUTED.relock();
+        if let Some((_, _, t, used)) = slots.iter_mut().find(|(k, kept, _, _)| *k == key && need.iter().all(|i| kept[*i])) {
+            *used = std::time::Instant::now();
+            return Ok(Tensors::Again(t.clone()));
         }
-        *slot = None; // the memory of the one before goes first
-        let (tensors, roots) = run_loaded_traced(&self.model, &Input::Tokens(self.tokens.clone()), None)?;
+        // the memory of the ones before goes first
+        slots.retain(|(k, ..)| v2 && *k != key);
+        while slots.len() >= RECOMPUTED_MAX {
+            slots.remove(0);
+        }
+        let mut keep = vec![!v2; self.trace.roots.len()];
+        need.iter().for_each(|i| keep[*i] = true);
+        let (tensors, roots) = if v2 {
+            let r = crate::stream::run_keep(&self.model, &self.tokens, self.tail, &keep, self.cheat2)?;
+            (r.kept, Some(r.roots))
+        } else {
+            run_loaded_traced(&self.model, &Input::Tokens(self.tokens.clone()), None)?
+        };
         let ok = match roots {
             Some(r) => r == self.trace.roots,
             None => tensors.len() == self.trace.roots.len() && tensors.iter().zip(&self.trace.roots).all(|(t, r)| tensor_root(t) == *r),
@@ -2059,21 +2588,20 @@ impl Prover {
             return bad("the trace computed again is not the one committed to");
         }
         let t = Arc::new(tensors);
-        *slot = Some((key, t.clone(), std::time::Instant::now()));
-        // the memory goes back once nobody has needed this trace for a while
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_secs(15));
-            let mut slot = RECOMPUTED.relock();
-            match slot.as_ref() {
-                Some((k, _, used)) if *k == key => {
-                    if used.elapsed() >= RECOMPUTED_TTL {
-                        *slot = None;
-                        return;
-                    }
+        slots.push((key, keep, t.clone(), std::time::Instant::now()));
+        // the memory goes back once nobody has needed a trace for a while (one thread watches while there is something to give back)
+        static WATCHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WATCHED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::thread::spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                let mut slots = RECOMPUTED.relock();
+                slots.retain(|(_, _, _, used)| used.elapsed() < RECOMPUTED_TTL);
+                if slots.is_empty() {
+                    WATCHED.store(false, std::sync::atomic::Ordering::SeqCst); // under the lock: whoever adds a trace next starts another watcher
+                    return;
                 }
-                _ => return, // another trace took the place (its own timer runs)
-            }
-        });
+            });
+        }
         Ok(Tensors::Again(t))
     }
 
@@ -2092,6 +2620,9 @@ impl Prover {
     /// `generate_sampled` for a model that has been checked already (`Model::load` does it, and a worker keeps it unchanged behind an `Arc`): a check reads
     /// every weight and takes about two seconds on a 4B model, which a job must not pay again. The steps are the same ones.
     pub fn generate_checked(model: Arc<Model>, weights: Arc<MerkleTree>, prompt: Vec<u32>, gen: u32, eos: Option<u32>, cheat: Option<(usize, usize)>, sampler: Option<(Sampling, Hash)>) -> Res<Prover> {
+        if model.program.version() == 2 {
+            return Prover::stream_generate(model, weights, prompt, gen, eos, cheat, sampler);
+        }
         let vocab = model.program.vocab();
         let (mut tokens, mut steps) = (vec![], vec![]);
         let mut last = None;
@@ -2165,7 +2696,135 @@ impl Prover {
         let tree = steps_tree(&steps, gen);
         let claim = GenClaim { tokens, steps_root: tree.root() };
         let run = GenRun { prompt, claim, steps, tree, cheat, cache: Mutex::new(None) };
-        Ok(Prover { model, trace, weights, tokens: ids, tensor_input: false, gen: Some(Box::new(run)), span_trees: Mutex::new(vec![]), held: last_held })
+        Ok(Prover { model, trace, weights, tokens: ids, tensor_input: false, gen: Some(Box::new(run)), span_trees: Mutex::new(vec![]), held: last_held, tail: 1, cheat2: None })
+    }
+
+    /// (version 2) One pass of the program on `tokens` with `tail` rows in its tail: keeps the roots and the output; the rest is computed again if a dispute needs it.
+    pub fn stream_pass(model: Arc<Model>, weights: Arc<MerkleTree>, tokens: Vec<u32>, tail: usize, cheat: crate::stream::Cheat) -> Res<Prover> {
+        let mut keep = vec![false; model.program.ops.len()];
+        *keep.last_mut().ok_or("an empty program")? = true;
+        let out = crate::stream::run_keep(&model, &tokens, tail, &keep, cheat)?;
+        Ok(Prover::of_stream(model, weights, tokens, tail, cheat, keep, out))
+    }
+
+    fn of_stream(model: Arc<Model>, weights: Arc<MerkleTree>, tokens: Vec<u32>, tail: usize, cheat2: crate::stream::Cheat, held: Vec<bool>, out: crate::stream::StreamOut) -> Prover {
+        Prover { model, trace: Trace::from_roots(out.kept, out.roots), weights, tokens, tensor_input: false, gen: None, span_trees: Mutex::new(vec![]), held: Some(held), tail, cheat2 }
+    }
+
+    /// (version 2) A generation is ONE growing run: the prompt in blocks, then one token at a time, every row computed once. The claim holds the tokens and the trace
+    /// root of the run on the prompt and all the generated tokens but the last (which nothing reads).
+    fn stream_generate(model: Arc<Model>, weights: Arc<MerkleTree>, prompt: Vec<u32>, gen: u32, eos: Option<u32>, cheat: Option<(usize, usize)>, sampler: Option<(Sampling, Hash)>) -> Res<Prover> {
+        Ctx::for_tokens(model.program.clone(), [0u8; 32], prompt.clone())?.with_gen(gen, eos)?;
+        let (first, max_len, vocab) = (prompt.len() - 1, prompt.len() + gen as usize - 1, model.program.vocab());
+        let mut keep = vec![false; model.program.ops.len()];
+        *keep.last_mut().ok_or("an empty program")? = true;
+        // a test cheater: (step, operation) = one wrong value in the row of the token that step reads
+        let cheat2: crate::stream::Cheat = match cheat {
+            Some((step, op)) => Some((op, first + step, (op * 131 + 17) % model.program.shapes_tail(max_len, gen as usize)?[op].1)),
+            None => None,
+        };
+        let debug = std::env::var_os("VEARL_INC_DEBUG").is_some();
+        let epoch = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        let (mut ids, mut tokens) = (prompt.clone(), vec![]);
+        let out = {
+            let mut own = None;
+            let mut eng = None;
+            match cheat2 {
+                Some(_) => own = Some(crate::stream::Session::new(&model, first, max_len, keep.clone())?),
+                None => eng = Some(crate::stream::open(&model, first, max_len, &keep, Some(crate::stream::public_scope()))?),
+            }
+            let mut feed = |t: &[u32]| -> Res<Vec<i16>> {
+                match (own.as_mut(), eng.as_mut()) {
+                    (Some(s), _) => s.feed_with(t, Some(&mut |k, p, c, v| if Some((k, p, c)) == cheat2 { crate::stream::bump(v) } else { v })),
+                    (_, Some(e)) => e.feed(t),
+                    _ => bad("no engine"),
+                }
+            };
+            if debug {
+                eprintln!("BENCH_START {:.3}", epoch());
+            }
+            let mut t = std::time::Instant::now();
+            let mut logits = vec![];
+            if cheat2.is_some() {
+                for b in prompt.chunks(crate::stream::BLOCK) {
+                    logits = feed(b)?;
+                }
+            } else {
+                logits = feed(&prompt)?;
+            }
+            loop {
+                if logits.len() != vocab {
+                    return bad("the program does not end with one row of logits");
+                }
+                let step = tokens.len();
+                let tok = match &sampler {
+                    Some((s, seed)) => pick(&logits, Some(s), seed, step),
+                    None => argmax(&logits),
+                };
+                tokens.push(tok);
+                if debug {
+                    eprintln!("[step {step}] total {:.4}s", t.elapsed().as_secs_f64());
+                }
+                t = std::time::Instant::now();
+                if tokens.len() == gen as usize || Some(tok) == eos {
+                    break;
+                }
+                ids.push(tok);
+                logits = feed(&[tok])?;
+            }
+            let out = match (own, eng) {
+                (Some(s), _) => s.out()?,
+                (_, Some(e)) => e.finish()?,
+                _ => return bad("no engine"),
+            };
+            if debug {
+                eprintln!("[commitment] {:.4}s", t.elapsed().as_secs_f64());
+                eprintln!("BENCH_END {:.3}", epoch());
+            }
+            out
+        };
+        let mut p = Prover::of_stream(model, weights, ids, tokens.len(), cheat2, keep, out);
+        let claim = GenClaim { tokens, steps_root: p.trace.root() };
+        p.gen = Some(Box::new(GenRun { prompt, claim, steps: vec![], tree: MerkleTree::new(vec![[0u8; 32]]), cheat, cache: Mutex::new(None) }));
+        Ok(p)
+    }
+
+    /// The three rows behind a cell of an attention (`Phase::AttnRoots`).
+    pub fn attn_rows(&self, op: usize, cell: usize) -> Res<[Vec<i64>; 3]> {
+        let p = &self.model.program;
+        let all = self.tensors(&needs(p, op))?;
+        let at = AttnCell::of(p, &p.shapes_tail(self.tokens.len(), self.tail)?, op, cell)?;
+        let (s, w, sums) = at.rows(&mut Direct { model: &self.model, tensors: &all, tokens: &self.tokens })?;
+        let wide = |v: Vec<i16>| v.into_iter().map(|x| x as i64).collect::<Vec<i64>>();
+        Ok([wide(s), wide(w), sums])
+    }
+
+    /// The openings that settle one entry of a row behind an attention cell (`Dispute::judge_attn` reads them in this order).
+    fn attn_evidence(&self, op: usize, cell: usize, which: u8, j: usize, before: Option<i64>) -> Res<Evidence> {
+        let p = &self.model.program;
+        let at = AttnCell::of(p, &p.shapes_tail(self.tokens.len(), self.tail)?, op, cell)?;
+        let rows = self.attn_rows(op, cell)?;
+        let open = |w: usize, i: usize| {
+            let c = i / CHUNK;
+            Opening::Row { which: w as u8, chunks: vec![RowChunk { index: c as u32, vals: rows[w][c * CHUNK..(c * CHUNK + CHUNK).min(rows[w].len())].to_vec(), path: attention_row_tree(w as u8, &rows[w]).proof(c) }] }
+        };
+        let all = self.tensors(&needs(p, op))?;
+        let mut rec = Recording { pr: self, direct: Direct { model: &self.model, tensors: &all, tokens: &self.tokens }, out: vec![] };
+        match which {
+            0 => {
+                at.score(&mut rec, j)?;
+            }
+            1 => rec.out.push(Opening::Scores(rows[0].iter().map(|x| *x as i16).collect())),
+            2 => {
+                rec.out.push(open(1, j));
+                if j > 0 && before.is_none() {
+                    rec.out.push(open(2, j - 1));
+                }
+                rec.tensor(at.v, j * at.dk + at.vc, 1)?;
+            }
+            _ => rec.out.push(open(2, at.seen - 1)),
+        }
+        Ok(Evidence(rec.out))
     }
 
     /// TEST ONLY: claims another token at `step` while keeping the steps (a wrong argmax).
@@ -2199,6 +2858,11 @@ impl Prover {
         }
         let mut ids = g.prompt.clone();
         ids.extend_from_slice(g.claim.tokens.get(..step)?);
+        if self.model.program.version() == 2 {
+            let p = Arc::new(Prover::stream_pass(self.model.clone(), self.weights.clone(), ids, 1, self.cheat2).ok()?);
+            *cache = Some((step, p.clone()));
+            return Some(p);
+        }
         let tensors = run_step(&self.model, &ids, step, g.cheat, None).ok()?.0;
         let p = Arc::new(Prover::shared(self.model.clone(), self.weights.clone(), tensors, ids));
         *cache = Some((step, p.clone()));
@@ -2236,8 +2900,8 @@ impl Prover {
     }
 
     pub fn evidence(&self, op: usize, cell: usize) -> Res<Evidence> {
-        let shapes = self.model.program.shapes_for(self.tokens.len())?;
-        let all = self.tensors()?;
+        let shapes = self.model.program.shapes_tail(self.tokens.len(), self.tail)?;
+        let all = self.tensors(&needs(&self.model.program, op))?;
         let mut rec = Recording { pr: self, direct: Direct { model: &self.model, tensors: &all, tokens: &self.tokens }, out: vec![] };
         compute_cell(&self.model.program, &shapes, op, cell, &mut rec)?;
         Ok(Evidence(rec.out))
@@ -2246,10 +2910,15 @@ impl Prover {
     /// The move this executor makes now, if it has one to make.
     pub fn next_move(&self, d: &Dispute, p: Party) -> Option<Move> {
         if let Some(g) = &self.gen {
-            let mine = if p == Party::A { Party::A } else { Party::B };
-            let _ = mine;
+            let v2 = self.model.program.version() == 2;
             match &d.phase {
                 Phase::GenReveal { a, b } if (if p == Party::A { a } else { b }).is_none() => return Some(Move::Gen(g.claim.clone())),
+                Phase::PrefixRoots { step, a, b } if (if p == Party::A { a } else { b }).is_none() => return Some(Move::PrefixRoot(self.step_prover(*step)?.root())),
+                Phase::Argmax { step } if v2 => {
+                    let inner = self.step_prover(*step)?;
+                    let row = inner.open_span(inner.model.program.ops.len() - 1, 0, inner.model.program.vocab()).ok()?;
+                    return Some(Move::Argmax { leaf: inner.root(), path: vec![], row });
+                }
                 Phase::Steps(ds) if !ds.has_posted(p) => {
                     return Some(Move::Children(g.tree.at(ds.level - 1, 2 * ds.index), g.tree.at(ds.level - 1, 2 * ds.index + 1)));
                 }
@@ -2262,6 +2931,9 @@ impl Prover {
                 Phase::Done(_) => return None,
                 _ => {}
             }
+            if v2 && d.ctx.gen == 0 && d.ctx.tail == self.tail && d.ctx.tokens.len() == self.tokens.len() {
+                return self.trace_move(d, p); // the dispute is about the run of the whole generation
+            }
             if d.ctx.gen == 0 {
                 // the dispute was re-rooted at one step: the rest is the ordinary game on that step's trace
                 let j = d.ctx.tokens.len().checked_sub(g.prompt.len())?;
@@ -2269,6 +2941,17 @@ impl Prover {
             }
             return None;
         }
+        self.trace_move(d, p)
+    }
+
+    /// The move of the ordinary game on this prover's own trace.
+    fn trace_move(&self, d: &Dispute, p: Party) -> Option<Move> {
+        let v2 = self.model.program.version() == 2;
+        // another member of this side stated a root that is not ours: that member answers for it, not us
+        if v2 && self.trace.root() != if p == Party::A { d.a_root } else { d.b_root } {
+            return None;
+        }
+        let ours = |rows: &[[Hash; 3]; 2], r: &[Vec<i64>; 3]| (0..3).all(|i| attention_row_tree(i as u8, &r[i]).root() == rows[p as usize][i]);
         match &d.phase {
             Phase::Trace(ds) if !ds.has_posted(p) => {
                 let (l, r) = (self.trace.tree.at(ds.level - 1, 2 * ds.index), self.trace.tree.at(ds.level - 1, 2 * ds.index + 1));
@@ -2276,18 +2959,39 @@ impl Prover {
             }
             Phase::TensorRoots { op, a, b, .. } if (if p == Party::A { a } else { b }).is_none() => Some(Move::TensorRoot(self.trace.roots[*op])),
             Phase::Tensor { op, descent } if !descent.has_posted(p) => {
-                let t = tensor_tree(&self.tensors().ok()?[*op]);
+                let t = self.span_tree(*op, &self.tensors(&needs(&self.model.program, *op)).ok()?[*op]);
                 Some(Move::Children(t.at(descent.level - 1, 2 * descent.index), t.at(descent.level - 1, 2 * descent.index + 1)))
             }
             Phase::Chunk { op, chunk, a, b, .. } if (if p == Party::A { a } else { b }).is_none() => {
-                let all = self.tensors().ok()?;
+                let all = self.tensors(&needs(&self.model.program, *op)).ok()?;
                 let t = &all[*op];
                 Some(Move::Chunk(t[chunk * CHUNK..(chunk * CHUNK + CHUNK).min(t.len())].to_vec()))
             }
             Phase::Judge { op, cell, .. } => self.evidence(*op, *cell).ok().map(Move::Evidence),
+            Phase::AttnRoots { op, cell, a, b, .. } if (if p == Party::A { a } else { b }).is_none() => {
+                let r = self.attn_rows(*op, *cell).ok()?;
+                Some(Move::AttnRoots([0, 1, 2].map(|i| attention_row_tree(i as u8, &r[i]).root())))
+            }
+            Phase::AttnRow { op, cell, which, rows, descent } if !descent.has_posted(p) => {
+                let r = self.attn_rows(*op, *cell).ok().filter(|r| ours(rows, r))?;
+                let t = attention_row_tree(*which, &r[*which as usize]);
+                Some(Move::Children(t.at(descent.level - 1, 2 * descent.index), t.at(descent.level - 1, 2 * descent.index + 1)))
+            }
+            Phase::AttnChunk { op, cell, which, rows, chunk, a, b, .. } if (if p == Party::A { a } else { b }).is_none() => {
+                let r = &self.attn_rows(*op, *cell).ok().filter(|r| ours(rows, r))?[*which as usize];
+                Some(Move::RowChunk(r[chunk * CHUNK..(chunk * CHUNK + CHUNK).min(r.len())].to_vec()))
+            }
+            Phase::AttnJudge { op, cell, which, rows, j, before, .. } if self.attn_rows(*op, *cell).is_ok_and(|r| ours(rows, &r)) => self.attn_evidence(*op, *cell, *which, *j, *before).ok().map(Move::Evidence),
             _ => None,
         }
     }
+}
+
+/// The tensors a dispute about operation `op` reads: its output and its inputs.
+fn needs(p: &Program, op: usize) -> Vec<usize> {
+    let mut v = op_inputs(&p.ops[op]);
+    v.push(op);
+    v
 }
 
 /// What a client does with the opening it asked an executor for: reads `len` values of the output of operation `op` of a job whose

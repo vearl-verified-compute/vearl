@@ -13,7 +13,7 @@ use crate::relock::Relock;
 use crate::chain::*;
 use crate::crypto::*;
 use crate::httpmini::{self, Request, Response};
-use crate::net::{now_secs, select_txs, submit_block, submit_tx, Shared};
+use crate::net::{next_ts, now_secs, select_txs, submit_block, submit_tx, wait_publishable, Shared};
 use crate::poolpoints::*;
 use crate::state::*;
 use crate::types::*;
@@ -705,10 +705,7 @@ impl Pool {
     fn make_job(&self, seq: u64) -> Result<Arc<Job>, String> {
         let (tpl, txs, ts) = {
             let mut n = self.sh.node.relock();
-            let ts = now_secs().max(n.chain.tip_ts() + 1);
-            if ts > now_secs() + MAX_FUTURE - 5 {
-                return Err("clock: the last block is too close to the future limit".into());
-            }
+            let ts = next_ts(&n.chain);
             let tpl = n.chain.template(WorkClass::Native, None)?;
             let txs = select_txs(&n, &self.pk, ts);
             (tpl, txs, ts)
@@ -906,7 +903,7 @@ impl Pool {
         }
         let (len, hashes): (u64, Vec<Option<Hash>>) = {
             let n = self.sh.node.relock();
-            (n.chain.height(), pending.iter().map(|(h, _)| n.chain.blocks.get(*h as usize).map(|b| b.header.hash())).collect())
+            (n.chain.height(), pending.iter().map(|(h, _)| n.chain.blocks.head(*h as usize).map(|b| b.hash)).collect())
         };
         let mut g = self.inner.relock();
         for ((h, hash), onchain) in pending.iter().zip(hashes) {
@@ -1427,6 +1424,8 @@ impl Pool {
         };
         let hash = header.hash();
         let proof = build_proof(&job.tpl.cm, ti as usize, tj as usize, &job.tpl.params);
+        // (a parent dated far ahead: the block waits for its time, a few seconds at most; `submit_block` refuses it if the chain moved meanwhile)
+        wait_publishable(job.ts, || self.sh.node.relock().chain.tip_hash() != job.tpl.prev);
         match submit_block(&self.sh, Block { header, proof, txs: job.txs.clone() }) {
             Ok(()) => {
                 let mut g = self.inner.relock();
@@ -1648,7 +1647,7 @@ impl Pool {
         {
             // only the blocks that are still on the main chain (same height and hash), or too recent to be decided, are listed
             let n = self.sh.node.relock();
-            rec.blocks.retain(|(bh, bhash, _)| n.chain.blocks.get(*bh as usize).map_or(true, |b| b.header.hash() == *bhash));
+            rec.blocks.retain(|(bh, bhash, _)| n.chain.blocks.head(*bh as usize).map_or(true, |b| b.hash == *bhash));
         }
         self.send_receipts(e); // final figures, before the epoch disappears
         let prev_hash = prev.map(|(_, h)| h).unwrap_or(ZERO_HASH);
@@ -1824,9 +1823,8 @@ impl Pool {
         let mut pot: BTreeMap<u64, f64> = BTreeMap::new();
         {
             let n = self.sh.node.relock();
-            for b in n.chain.blocks.iter().filter(|b| b.header.miner == self.pk && b.header.timestamp >= start) {
-                let ts = b.header.timestamp;
-                let useful = !matches!(b.header.class, WorkClass::Native);
+            for b in n.chain.blocks.heads().iter().filter(|b| n.chain.blocks.miner(b) == self.pk && b.timestamp >= start) {
+                let (ts, useful) = (b.timestamp, b.useful);
                 let pts = if useful { self.cfg.useful_mult } else { 1.0 } * if ts - start < self.cfg.early_days * 86400 { self.cfg.early_mult } else { 1.0 };
                 *pot.entry((ts - start) / 86400).or_default() += pts;
             }

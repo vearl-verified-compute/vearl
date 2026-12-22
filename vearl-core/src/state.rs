@@ -100,13 +100,13 @@ pub fn verify_account_proof(root: &Hash, pk: &PubKey, balance: u64, nonce: u64, 
     index < count && verify_proof(root, account_leaf(index, pk, balance, nonce), index + 1, path, depth_for(count + 1))
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Account {
     pub balance: u64,
     pub nonce: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum JobStatus {
     Open,
     Claimed { worker: PubKey, bond: u64 },
@@ -116,7 +116,7 @@ pub enum JobStatus {
     Expired,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Job {
     pub client: PubKey,
     pub a_root: Hash,
@@ -135,7 +135,7 @@ pub struct Job {
     pub served: Vec<(u32, u32, Vec<i32>, Vec<Hash>)>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PendingFetch {
     pub i: u32,
     pub j: u32,
@@ -143,14 +143,14 @@ pub struct PendingFetch {
 }
 
 /// History of a worker (informational: clients can use it to choose; the protocol does not enforce it).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Reputation {
     pub done: u32,
     pub slashed: u32,
     pub expired: u32,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct State {
     pub accounts: BTreeMap<PubKey, Account>,
     pub jobs: BTreeMap<JobId, Job>,

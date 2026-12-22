@@ -306,7 +306,7 @@ fn a_wrong_challenge_costs_the_challenger_its_stake_and_the_result_stands() {
 }
 
 #[test]
-fn a_result_accepts_only_a_few_public_challenges_so_that_it_cannot_be_held_back_for_ever() {
+fn lost_challenges_do_not_hold_a_result_back_for_ever() {
     let mut n = net();
     let mm = n.model.clone();
     let toks = tokens(20, 9);
@@ -316,17 +316,20 @@ fn a_result_accepts_only_a_few_public_challenges_so_that_it_cannot_be_held_back_
     commit_reveal(&mut n, &id, &[(drawn[0], ph.trace.root()), (drawn[1], ph.trace.root())]);
     let watchers: Vec<u8> = WORKERS.iter().copied().filter(|s| !drawn.contains(&pk(*s))).collect();
     assert_eq!(watchers.len(), 3);
-    for w in &watchers[..MAX_CHALLENGES as usize] {
+    let InferStatus::Agreed { at, .. } = status(&n, &id) else { panic!() };
+    let start = n.c.height();
+    for w in &watchers {
+        // every one is heard while the window is open, none opens it again
         send(&mut n.c, *w, InferTx::Challenge { job: id, root: pc.trace.root() }).unwrap();
+        if !matches!(status(&n, &id), InferStatus::Agreed { challenge: Some(_), .. }) {
+            assert!(n.c.height() > start + CHALLENGE_WINDOW, "refused only once the window is over");
+            assert_eq!(n.c.state.holders[&pk(*w)].bond, 5 * COIN, "no effect: its bond is not taken");
+            continue;
+        }
         play_duel(&mut n, &id, &[(drawn[0], &ph), (drawn[1], &ph), (pk(*w), &pc)]);
-        assert!(matches!(status(&n, &id), InferStatus::Agreed { challenge: None, .. }), "a lost challenge: the result stands");
+        let InferStatus::Agreed { at: now, root, challenge: None, .. } = status(&n, &id) else { panic!("{:?}", status(&n, &id)) };
+        assert_eq!((now, root), (at, ph.trace.root()), "a lost challenge: the result stands and its window does not start again");
     }
-    assert_eq!(n.c.state.infer[&id].challenges, MAX_CHALLENGES);
-    // one more: no effect, its bond is not taken, and the window is not opened again
-    let last = watchers[MAX_CHALLENGES as usize];
-    send(&mut n.c, last, InferTx::Challenge { job: id, root: pc.trace.root() }).unwrap();
-    assert!(matches!(status(&n, &id), InferStatus::Agreed { challenge: None, .. }));
-    assert_eq!(n.c.state.holders[&pk(last)].bond, 5 * COIN);
     long_wait(&mut n.c);
     send(&mut n.c, MINER, InferTx::Settle { job: id }).unwrap();
     assert!(matches!(status(&n, &id), InferStatus::Settled { .. }));
@@ -369,7 +372,10 @@ fn a_dispute_whose_party_goes_silent_is_lost_by_that_party() {
     send(&mut n.c, who(&drawn[1]), InferTx::Move { job: id, mv }).unwrap();
     send(&mut n.c, MINER, InferTx::Close { job: id }).unwrap(); // not overdue yet: no effect
     assert!(matches!(status(&n, &id), InferStatus::Disputing { .. }));
-    advance(&mut n.c, 12);
+    advance(&mut n.c, 12); // the answers may be kept out of a few blocks by a cheater that mines: no side loses for that
+    send(&mut n.c, MINER, InferTx::Close { job: id }).unwrap();
+    assert!(matches!(status(&n, &id), InferStatus::Disputing { .. }), "lost after 12 blocks only");
+    advance(&mut n.c, vearl_core::inferjob::CLOCK_BLOCKS as usize);
     send(&mut n.c, MINER, InferTx::Close { job: id }).unwrap();
     // the honest executor never answered: it lost, the cheater (who moved) is the survivor
     let InferStatus::Agreed { workers, .. } = status(&n, &id) else { panic!("{:?}", status(&n, &id)) };

@@ -75,7 +75,16 @@ impl Rec {
 
 /// One generation job: `cheat` = None for an honest pair, Some((step, op)) for a cheater, `lie` = a wrong token at that step.
 fn lifecycle(name: &'static str, cheat: Option<(usize, usize)>, lie: Option<usize>) -> (&'static str, Rec) {
-    let model = model();
+    lifecycle_of(model(), name, cheat, lie)
+}
+
+/// The same with the program of version 2 (docs/28): its dispute has other phases and moves.
+fn lifecycle_v2(name: &'static str, cheat: Option<(usize, usize)>, lie: Option<usize>) -> (&'static str, Rec) {
+    let m = model();
+    lifecycle_of(Model::new(m.program.fused().unwrap(), m.mats, m.tables), name, cheat, lie)
+}
+
+fn lifecycle_of(model: Model, name: &'static str, cheat: Option<(usize, usize)>, lie: Option<usize>) -> (&'static str, Rec) {
     let (mut r, mid) = Rec::new(&model);
     let weights = Arc::new(model.weights_tree());
     let model = Arc::new(model);
@@ -229,7 +238,15 @@ fn fuzz(name: &str, rec: &Rec, per_pair: usize, seed: u64, st: &mut Stats) {
 
 #[test]
 fn mutated_inference_transactions_never_panic_and_never_break_conservation() {
-    let fams = [lifecycle("honest", None, None), lifecycle("cheater step 2", Some((2, 9)), None), lifecycle("wrong token", None, Some(2))];
+    check(&[lifecycle("honest", None, None), lifecycle("cheater step 2", Some((2, 9)), None), lifecycle("wrong token", None, Some(2))], 0);
+}
+
+#[test]
+fn mutated_transactions_of_version_2_never_panic_and_never_break_conservation() {
+    check(&[lifecycle_v2("v2 wrong attention cell", Some((2, 9)), None), lifecycle_v2("v2 wrong logits", Some((1, 14)), None), lifecycle_v2("v2 wrong token", None, Some(2))], 100);
+}
+
+fn check(fams: &[(&'static str, Rec)], seed_base: u64) {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         if std::thread::current().name().map_or(false, |n| n.contains("mutated")) && std::env::var("FUZZ_VERBOSE").is_err() {
@@ -241,7 +258,7 @@ fn mutated_inference_transactions_never_panic_and_never_break_conservation() {
     let seed0: u64 = std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut st = Stats { tried: 0, decoded: 0, applied: 0, panics: vec![], broken: vec![] };
     for (i, (name, rec)) in fams.iter().enumerate() {
-        fuzz(name, rec, per_pair, 5000 + i as u64 + seed0, &mut st);
+        fuzz(name, rec, per_pair, 5000 + seed_base + i as u64 + seed0, &mut st);
     }
     println!("fuzz: {} mutants, {} decoded, {} accepted (including the originals), {} panics, {} conservation violations", st.tried, st.decoded, st.applied, st.panics.len(), st.broken.len());
     for p in st.panics.iter().take(5).chain(st.broken.iter().take(5)) {

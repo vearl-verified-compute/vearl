@@ -180,6 +180,7 @@ fn main() {
             "--infer-cheat-op" => infer_cheat_op = Some(it.next().expect("--infer-cheat-op N").parse().expect("integer")),
             "--cheat-garbage" => cheat_garbage = true,
             "--no-native" => no_native = true,
+            "--full-replay" => std::env::set_var("VEARL_FULL_REPLAY", "1"), // validates every block of the block file again instead of trusting the state file
             "--models-dir" => models_dir = Some(std::path::PathBuf::from(it.next().expect("--models-dir DIR"))),
             "--max-jobs" => max_jobs = it.next().expect("--max-jobs N").parse().expect("integer >= 1"),
             "--ask" => ask = Some((it.next().expect("--ask VRL").parse::<f64>().expect("number") * vearl_core::state::COIN as f64) as u64),
@@ -362,9 +363,9 @@ fn main() {
         last_sigma = now_sigma;
         let (mined, last_ts, balance, tiles, target, mempool) = {
             let n = handle.shared.node.relock();
-            let mine: Vec<&vearl_core::types::Block> = n.chain.blocks.iter().filter(|b| b.header.miner == me).collect();
+            let mine: Vec<&vearl_core::blocks::Head> = n.chain.blocks.heads().iter().filter(|b| n.chain.blocks.miner(b) == me).collect();
             let tl = n.chain.params.tiles() as f64;
-            (mine.len(), mine.last().map(|b| b.header.timestamp), n.chain.state.balance(&me), tl * tl, n.chain.target, n.mempool.len())
+            (mine.len(), mine.last().map(|b| b.timestamp), n.chain.state.balance(&me), tl * tl, n.chain.target, n.mempool.len())
         };
         let tile_rate = ema * tiles;
         let ago = last_ts.map(|t| {

@@ -1,4 +1,6 @@
 //! Chain: block validation, difficulty, cumulative work, miner (CPU or GPU) for the testnet.
+use crate::blocks::Head;
+#[cfg(feature = "gpu")]
 use crate::relock::Relock;
 use crate::crypto::*;
 use crate::state::*;
@@ -137,22 +139,22 @@ pub fn asert_core(anchor_target: u64, time_delta: i128, height_delta: u64, ideal
 
 /// Target of the block that follows `blocks` with ASERT. Anchor = the FIRST block (its target, and a parent assumed on schedule: `ts_0 - T`); thus
 /// the schedule starts from the first mined block, not from the genesis timestamp (often very old).
-pub fn asert_next_target(blocks: &[Block], halflife: u64) -> Option<u64> {
+pub fn asert_next_target(blocks: &[Head], halflife: u64) -> Option<u64> {
     let (first, tip) = (blocks.first()?, blocks.last()?);
-    let time_delta = tip.header.timestamp as i128 - (first.header.timestamp as i128 - BLOCK_TIME as i128);
-    Some(asert_core(first.header.target, time_delta, (blocks.len() - 1) as u64, BLOCK_TIME, halflife))
+    let time_delta = tip.timestamp as i128 - (first.timestamp as i128 - BLOCK_TIME as i128);
+    Some(asert_core(first.target, time_delta, (blocks.len() - 1) as u64, BLOCK_TIME, halflife))
 }
 
 pub const LWMA_N: usize = 90; // 900 s of blocks, as the half-life of ASERT
 
 /// LWMA-1: mean target of the window x (weighted sum of solve times) / (T x N(N+1)/2).
 /// Solve times bounded to [1, 6T]; variation per block bounded to [x0.5; x2]. Integers only.
-pub fn lwma_next_target(blocks: &[Block], fallback: u64) -> u64 {
+pub fn lwma_next_target(blocks: &[Head], fallback: u64) -> u64 {
     let len = blocks.len();
     if len < LWMA_N + 1 {
         return fallback;
     }
-    let w: Vec<(u64, u64)> = blocks[len - LWMA_N - 1..].iter().map(|b| (b.header.timestamp, b.header.target)).collect();
+    let w: Vec<(u64, u64)> = blocks[len - LWMA_N - 1..].iter().map(|b| (b.timestamp, b.target)).collect();
     lwma_core(&w)
 }
 
@@ -292,7 +294,7 @@ pub fn devnet_genesis() -> GenesisConfig {
 
 pub struct Chain {
     pub params: WorkParams,
-    pub blocks: Vec<Block>,
+    pub blocks: crate::blocks::Blocks,
     pub state: State,
     pub target: u64,
     pub genesis_supply: u64,
@@ -350,7 +352,7 @@ impl Chain {
         }
         let mut snaps = std::collections::BTreeMap::new();
         snaps.insert(0, (state.clone(), initial_target));
-        Self { params, blocks: vec![], state, target: initial_target, genesis_supply: supply, retarget: Retarget::default(), genesis_ts, snaps, native: HashMap::new(), gpu_cache: Default::default(), proof_keep: PROOF_KEEP }
+        Self { params, blocks: Default::default(), state, target: initial_target, genesis_supply: supply, retarget: Retarget::default(), genesis_ts, snaps, native: HashMap::new(), gpu_cache: Default::default(), proof_keep: PROOF_KEEP }
     }
 
     /// Tests: keep the proofs of fewer blocks (must stay above what a reorganisation can touch in the scenario).
@@ -374,13 +376,13 @@ impl Chain {
         self.blocks.len() as u64
     }
     pub fn tip_hash(&self) -> Hash {
-        self.blocks.last().map(|b| b.header.hash()).unwrap_or([0u8; 32])
+        self.blocks.heads().last().map_or([0u8; 32], |h| h.hash)
     }
     pub fn tip_ts(&self) -> u64 {
-        self.blocks.last().map(|b| b.header.timestamp).unwrap_or(self.genesis_ts)
+        self.blocks.heads().last().map_or(self.genesis_ts, |h| h.timestamp)
     }
     pub fn total_work(&self) -> u128 {
-        self.blocks.iter().map(|b| block_work(b.header.target)).sum()
+        self.blocks.work_from(0)
     }
 
     pub fn native_committed(&mut self, epoch: u64) -> &CommittedMatrices {
@@ -436,11 +438,30 @@ impl Chain {
     fn evict_buried_proof(&mut self) {
         let len = self.blocks.len();
         if len > self.proof_keep {
-            let b = &mut self.blocks[len - 1 - self.proof_keep];
+            let Some(b) = self.blocks.in_memory_mut(len - 1 - self.proof_keep) else { return };
             if matches!(b.header.class, WorkClass::Native) && !b.proof.is_evicted() {
                 b.proof = TileProof::evicted(b.proof.ti, b.proof.tj);
             }
         }
+    }
+
+    /// What a start needs to go on from an old block (`blocks::Checkpoint`): the oldest snapshot still held, so that a reorganisation after the start can go back as far
+    /// as before it. `None` as long as only the genesis is that old.
+    pub fn checkpoint(&self) -> Option<(crate::blocks::Checkpoint, Vec<u8>)> {
+        let (h, (state, target)) = self.snaps.range(1..).next()?;
+        let index = self.blocks.index_bytes(*h as usize)?;
+        let tip = self.blocks.head(*h as usize - 1)?.hash;
+        Some((crate::blocks::Checkpoint { rules: crate::blocks::rules_id(), genesis: self.state.chain_id, height: *h, tip, target: *target, index: [0u8; 32], state: state.clone() }, index))
+    }
+
+    /// Goes on from a checkpoint of this node (this chain is still at its genesis).
+    pub fn resume(&mut self, c: crate::blocks::Checkpoint, blocks: crate::blocks::Blocks) -> Result<(), String> {
+        if self.height() != 0 || c.genesis != self.state.chain_id || blocks.len() as u64 != c.height || blocks.heads().last().map(|h| h.hash) != Some(c.tip) {
+            return Err("the checkpoint is not of this chain".into());
+        }
+        (self.blocks, self.state, self.target) = (blocks, c.state, c.target);
+        self.snaps.insert(c.height, (self.state.clone(), self.target));
+        Ok(())
     }
 
     /// Verifies the supply: balances + escrows + bonds + burn == genesis + emission.
@@ -573,8 +594,8 @@ impl Chain {
         self.target = match self.retarget {
             Retarget::Fixed => self.target,
             Retarget::Ema => ema,
-            Retarget::Lwma => lwma_next_target(&self.blocks, ema),
-            Retarget::Asert => asert_next_target(&self.blocks, ASERT_HALFLIFE).unwrap_or(self.target),
+            Retarget::Lwma => lwma_next_target(self.blocks.heads(), ema),
+            Retarget::Asert => asert_next_target(self.blocks.heads(), ASERT_HALFLIFE).unwrap_or(self.target),
             Retarget::AsertRelative => asert_relative_target(self.target, if self.blocks.len() < 2 { BLOCK_TIME } else { dt }),
         };
         let h = self.height();
@@ -597,7 +618,7 @@ impl Chain {
             return Err("cannot rewind above tip".into());
         }
         let snap_h = *self.snaps.range(..=h).next_back().map(|(k, _)| k).ok_or("no snapshot")?;
-        let mut tail = self.blocks.split_off(snap_h as usize);
+        let mut tail = self.blocks.split_off(snap_h as usize)?;
         let (st, tg) = self.snaps[&snap_h].clone();
         self.state = st;
         self.target = tg;
@@ -625,13 +646,13 @@ impl Chain {
         if fork_h > self.height() {
             return Err("fork above tip".into());
         }
-        let local_work = Self::work_of(&self.blocks[fork_h as usize..]);
+        let local_work = self.blocks.work_from(fork_h as usize);
         let cand_claimed = Self::work_of(&cand);
         // from genesis, the reference timestamp is that of the first block (the genesis date is arbitrary, often very old)
-        let elapsed = match (fork_h, self.blocks.first()) {
+        let elapsed = match (fork_h, self.blocks.head(0)) {
             (_, None) => 0,
-            (0, Some(b0)) => self.tip_ts().saturating_sub(b0.header.timestamp),
-            (h, Some(_)) => self.tip_ts().saturating_sub(self.blocks[h as usize - 1].header.timestamp),
+            (0, Some(b0)) => self.tip_ts().saturating_sub(b0.timestamp),
+            (h, Some(_)) => self.tip_ts().saturating_sub(self.blocks.heads()[h as usize - 1].timestamp),
         };
         if !reorg_accepted(local_work, cand_claimed, elapsed, mess) {
             return Err("candidate does not out-work the local chain enough".into());
@@ -646,7 +667,7 @@ impl Chain {
             }
             applied += 1;
         }
-        let new_work = Self::work_of(&self.blocks[fork_h as usize..]);
+        let new_work = self.blocks.work_from(fork_h as usize);
         let ok = failure.is_none() && reorg_accepted(local_work, new_work, elapsed, mess);
         if !ok {
             // restoration: go back to fork_h then replay the old blocks (already valid)

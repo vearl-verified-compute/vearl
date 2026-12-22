@@ -553,7 +553,7 @@ static void b3_context_key(const char* s, uint32_t* out) {
     b3_compress(IV8, blk, 0, 0, (uint32_t)len, B3_CHUNK_START | B3_CHUNK_END | B3_ROOT | B3_DKC, out);
 }
 
-struct LeafJob { size_t off, len, first, dst, root; }; // a tensor: its place in the arena, its number of values, the index of its first leaf (all tensors one after the other), the node index of its first leaf in the tree buffer, of its root
+struct LeafJob { size_t off, len, first, dst, root, chunk0 = 0; }; // a tensor: its place in the arena, its number of values, the index of its first leaf (all tensors one after the other), the node index of its first leaf in the tree buffer, of its root
 struct B3Key { uint32_t w[8]; };
 
 // the values 2p and 2p + 1 of a leaf (n values from `v`, 2-byte aligned only) as one little-endian word; 0 past the end: the message is zero padded
@@ -586,7 +586,7 @@ __global__ void __launch_bounds__(LEAF_WARPS * 32) k_leaves(const int16_t* arena
     const int odd = (int)(((size_t)v >> 1) & 1);
     const unsigned long long wptr = (unsigned long long)((size_t)v & ~(size_t)3); // when odd, the first value is the high half of w[0]
     const int L = 8 + 2 * n, C = (L + 1023) / 1024;
-    const uint32_t c_lo = (uint32_t)c; // a chunk index below 2^32: the high word of the index is zero
+    const uint32_t c_lo = (uint32_t)(jb.chunk0 + c); // a chunk index below 2^32: the high word of the index is zero
     uint32_t cvs[3][8], res[8];
     #pragma unroll
     for (int ch = 0; ch < 3; ch++) {
@@ -1489,6 +1489,746 @@ int vearl_i16_r_poke(void* p, size_t off, const int16_t* vals, size_t n) {
     CK(cudaSetDevice(c->dev));
     if (!c->arena || off + n > c->arena_n) return -1;
     CK(cudaMemcpy(c->arena + off, vals, n * 2, cudaMemcpyHostToDevice));
+    return 0;
+}
+
+} // extern "C"
+
+// ================================================================ programs of version 2 (docs/28): sequences computed block by block, keys and values kept here
+//
+// A `Seq` is one sequence: for every attention, its keys K [heads][cap][hd] (a head reads its own keys without jumping over the others) and its
+// values transposed V [dk][cap] (a value of the context is then a product along a row); for
+// every operation, what its Merkle tree needs to go on: the values of the unfinished chunk and the finished subtrees (one hash per level). A block may hold the rows of
+// several sequences, one after the other: every operation but the attention works row by row and does not see the difference.
+
+#define SLV 22 // levels of a tree: 2^30 values are 2^20 chunks
+
+struct Seq {
+    int nops, nattn, cap;
+    void* mem = nullptr;
+    std::vector<int16_t*> K, V;
+    std::vector<int> dk, hd; // values of a key (all heads), of a head (known from the first block on)
+    int16_t* res; // [nops][1024]
+    uint32_t* F;  // [nops][SLV][8]
+    std::vector<size_t> have; // values committed so far, per operation
+};
+
+struct AttnJob {
+    int16_t *K, *V;
+    size_t S, B;        // place of this sequence in the weights of a group, and in its scores when they are stored by tiles
+    int row0, b, from, Tk, Ts, cap, dk;
+    int fs, fc, fm;     // first block of the scores, of the context, first row of the softmax
+};
+
+template <class J, class I> __device__ __forceinline__ int find_job(const J* jobs, int n, I x, int J::*first) {
+    int lo = 0, hi = n - 1;
+    while (lo < hi) { const int mid = (lo + hi + 1) >> 1; if ((I)(jobs[mid].*first) <= x) lo = mid; else hi = mid - 1; }
+    return lo;
+}
+
+// the rows of keys and values of this block into the caches
+__global__ void s_put(const AttnJob* jobs, int n, const int16_t* k, const int16_t* v, size_t total, int dk, int hd) {
+    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int r = (int)(i / dk), c = (int)(i % dk);
+    const AttnJob& j = jobs[find_job(jobs, n, r, &AttnJob::row0)];
+    const int t = j.from + r - j.row0;
+    j.K[((size_t)(c / hd) * j.cap + t) * hd + c % hd] = k[i];
+    j.V[(size_t)c * j.cap + t] = v[i];
+}
+
+__device__ __forceinline__ void bytes4(const int16_t* p, uint32_t& hi, uint32_t& lo, long long& sum) {
+    const uint2 w = *(const uint2*)p; // four values
+    hi = __byte_perm(w.x, w.y, 0x7531);
+    lo = __byte_perm(w.x, w.y, 0x6420) ^ 0x80808080u;
+    sum += (int)(int16_t)w.x + ((int)w.x >> 16) + (int)(int16_t)w.y + ((int)w.y >> 16);
+}
+
+// The arithmetic of bdot_tc for one group of key heads (blockIdx.z) and all the query heads that read it: M = ratio * b rows (a row = a token and one of the `ratio` query
+// heads), so the keys and the values are read once for the group.   CTX = false: scores = q . k;   CTX = true: context = weights . v
+// The two products that weigh 256 (high x low, low x high) go to the same 32-bit sums: at most
+// 2 * 128 * 127 * 65,536 terms (int16::MAX_LEN) < 2^31, since -32768 is not a value (128 * 128 would need it). Registers are what these kernels lack.
+// A warp computes 16 rows x 32 columns. The four warps of a block share their columns (COLS = false) or, when there are few rows, their rows (COLS = true).
+__host__ __device__ __forceinline__ constexpr int dot_rows(bool cols) { return cols ? 16 : 64; }
+__host__ __device__ __forceinline__ constexpr int dot_cols(bool cols) { return cols ? 128 : 32; }
+
+template <bool CTX, bool COLS>
+__global__ void __launch_bounds__(128) s_dot(const AttnJob* jobs, int njobs, const int16_t* Q, int16_t* S, size_t sg, int16_t* out, int g0, int ratio, int hd, int dq, int m, int s) {
+    const int grp = g0 + blockIdx.z;
+    const AttnJob j = jobs[find_job(jobs, njobs, (int)blockIdx.x, CTX ? &AttnJob::fc : &AttnJob::fs)];
+    const int M = ratio * j.b, N = CTX ? hd : j.Tk, K = CTX ? j.Tk : hd;
+    const int loc = blockIdx.x - (CTX ? j.fc : j.fs), nc = (N + dot_cols(COLS) - 1) / dot_cols(COLS);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int r0 = loc / nc * dot_rows(COLS) + (COLS ? 0 : warp * 16), c0 = loc % nc * dot_cols(COLS) + (COLS ? warp * 32 : 0);
+    if (r0 >= M || c0 >= N) return;
+    int16_t* Sg = S + (size_t)blockIdx.z * sg + j.S;
+    auto qrow = [&](int row) { return (size_t)(j.row0 + row / ratio) * dq + (size_t)(grp * ratio + row % ratio) * hd; };
+    const int16_t* pa[2];
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+        const int row = r0 + g + 8 * r;
+        pa[r] = row >= M ? nullptr : CTX ? Sg + (size_t)row * j.Ts : Q + qrow(row);
+    }
+    const int16_t* pb[4];
+    #pragma unroll
+    for (int n = 0; n < 4; n++) {
+        const int col = c0 + n * 8 + g;
+        pb[n] = col >= N ? nullptr : CTX ? j.V + (size_t)(grp * hd + col) * j.cap : j.K + ((size_t)grp * j.cap + col) * hd;
+    }
+    int acc[3][4][4];
+    long long sa[2], sb[4] = {0, 0, 0, 0};
+    sa[0] = sa[1] = 0;
+    #pragma unroll
+    for (int p = 0; p < 3; p++)
+        #pragma unroll
+        for (int n = 0; n < 4; n++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) acc[p][n][e] = 0;
+    int blocks = 0; // of 32 terms that were added
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        uint32_t ah[4], al[4], any = 0;
+        #pragma unroll
+        for (int q = 0; q < 4; q++) {
+            const int kb = k0 + 4 * t + 16 * (q >> 1);
+            ah[q] = 0; al[q] = 0x80808080u;
+            if (kb < K && pa[q & 1]) bytes4(pa[q & 1] + kb, ah[q], al[q], sa[q & 1]);
+            any |= ah[q] | (al[q] ^ 0x80808080u);
+        }
+        // most weights of a long context are 0: 32 keys that weigh nothing for the rows of the warp add nothing to any sum, their values are not even read
+        if (CTX && __all_sync(0xffffffff, any == 0)) continue;
+        blocks++;
+        #pragma unroll
+        for (int n = 0; n < 4; n++) {
+            uint32_t bh[2] = {0, 0}, bl[2] = {0x80808080u, 0x80808080u};
+            #pragma unroll
+            for (int q = 0; q < 2; q++) {
+                const int kb = k0 + 4 * t + 16 * q;
+                if (kb < K && pb[n]) bytes4(pb[n] + kb, bh[q], bl[q], sb[n]);
+            }
+            mma_s8(acc[0][n], ah, bh[0], bh[1]);
+            mma_s8(acc[1][n], ah, bl[0], bl[1]);
+            mma_s8(acc[1][n], al, bh[0], bh[1]);
+            mma_s8(acc[2][n], al, bl[0], bl[1]);
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; r++) { sa[r] += __shfl_xor_sync(0xffffffff, sa[r], 1); sa[r] += __shfl_xor_sync(0xffffffff, sa[r], 2); }
+    #pragma unroll
+    for (int n = 0; n < 4; n++) { sb[n] += __shfl_xor_sync(0xffffffff, sb[n], 1); sb[n] += __shfl_xor_sync(0xffffffff, sb[n], 2); }
+    const long long kc = (long long)(blocks * 32) * 16384;
+    #pragma unroll
+    for (int n = 0; n < 4; n++) {
+        const long long sbc[2] = {__shfl_sync(0xffffffff, sb[n], 2 * t * 4), __shfl_sync(0xffffffff, sb[n], (2 * t + 1) * 4)};
+        const int col = c0 + n * 8 + 2 * t;
+        #pragma unroll
+        for (int rh = 0; rh < 2; rh++) {
+            const int row = r0 + g + 8 * rh;
+            if (row >= M) continue;
+            int16_t v[2];
+            #pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const int i = rh * 2 + e;
+                const long long z = (long long)acc[0][n][i] * 65536 + (long long)acc[1][n][i] * 256 + acc[2][n][i] + (sa[rh] + sbc[e]) * 128 - kc;
+                v[e] = round_sat(z, m, s);
+            }
+            if (CTX) {
+                if (col < N) out[qrow(row) + col] = v[0];
+                if (col + 1 < N) out[qrow(row) + col + 1] = v[1];
+            } else *(short2*)(Sg + (size_t)row * j.Ts + col) = make_short2(v[0], v[1]); // rows are padded to 32: past the last key the softmax writes 0
+        }
+    }
+}
+
+// The same products for many rows: tiles of 64 rows x 128 columns, copied ahead of the computation into shared memory (as lin_tc), 32 terms at a time, so that each value
+// of the operands crosses the memory of the card and the caches a few times only. Head sizes that are multiples of 32.
+// The values stay whole (int16) in shared memory: ldmatrix gives a thread the terms 2t, 2t + 1 of each run of 8, of both operands alike, and the order of the terms of a
+// sum does not matter; they are split into bytes in the registers.
+#define AT_M 64
+#define AT_N 128
+#define AT_ST 3
+template <bool CTX>
+__global__ void __launch_bounds__(512) s_dot_tiled(const AttnJob* jobs, int njobs, const int16_t* Q, int16_t* S, size_t sg, int16_t* out, int g0, int ratio, int hd, int dq, int m, int s) {
+    __shared__ __align__(128) uint8_t smem[AT_ST * (AT_M + AT_N) * 64];
+    const int grp = g0 + blockIdx.z;
+    const AttnJob j = jobs[find_job(jobs, njobs, (int)blockIdx.x, CTX ? &AttnJob::fc : &AttnJob::fs)];
+    const int M = ratio * j.b, N = CTX ? hd : j.Tk, KT = ((CTX ? j.Tk : hd) + 31) / 32;
+    const int loc = blockIdx.x - (CTX ? j.fc : j.fs), nc = (N + AT_N - 1) / AT_N, nr = (M + AT_M - 1) / AT_M;
+    // the blocks that run together share the long operand: the scores go down the rows first (the same keys), the context along the columns first (the same weights)
+    const int tr = CTX ? loc / nc : loc % nr, tc = CTX ? loc % nc : loc / nr, br = tr * AT_M, bc = tc * AT_N;
+    const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3, wr = (tid >> 7) * 16, wc = ((tid >> 5) & 3) * 32;
+    int16_t* Sg = S + (size_t)blockIdx.z * sg + j.S;
+    auto qrow = [&](int row) { return (size_t)(j.row0 + row / ratio) * dq + (size_t)(grp * ratio + row % ratio) * hd; };
+    // the lines this thread copies at every step; past the end of an operand the last line again (its results are thrown away)
+    const int la = tid >> 2, lb0 = tid >> 2, ch = tid & 3;
+    const int16_t *ga = nullptr, *gb;
+    if (la < AT_M) { const int row = min(br + la, M - 1); ga = (CTX ? Sg + (size_t)row * j.Ts : Q + qrow(row)) + ch * 8; }
+    { const int col = min(bc + lb0, N - 1); gb = (CTX ? j.V + (size_t)(grp * hd + col) * j.cap : j.K + ((size_t)grp * j.cap + col) * hd) + ch * 8; }
+    const int off = (tid >> 2) * 64 + ((ch ^ ((tid >> 3) & 3)) << 4);
+    auto issue = [&](int stage, int kt) {
+        if (kt < KT) {
+            uint8_t* st = smem + stage * (AT_M + AT_N) * 64;
+            if (ga) cp16(smem_u32(st + off), ga + kt * 32);
+            cp16(smem_u32(st + AT_M * 64 + off), gb + kt * 32);
+        }
+        cp_commit();
+    };
+    int acc[3][4][4], sa[2] = {0, 0}, sb[4] = {0, 0, 0, 0}, blocks = 0;
+    #pragma unroll
+    for (int p = 0; p < 3; p++)
+        #pragma unroll
+        for (int n = 0; n < 4; n++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) acc[p][n][e] = 0;
+    auto two = [](uint32_t x) { return (int)(int16_t)x + ((int)x >> 16); };
+    #pragma unroll
+    for (int i = 0; i < AT_ST - 1; i++) issue(i, i);
+    for (int kt = 0; kt < KT; kt++) {
+        cp_wait<AT_ST - 2>();
+        __syncthreads();
+        issue((kt + AT_ST - 1) % AT_ST, kt + AT_ST - 1);
+        const uint8_t* A = smem + (kt % AT_ST) * (AT_M + AT_N) * 64;
+        const uint8_t* B = A + AT_M * 64;
+        uint32_t ah[4], al[4], any = 0;
+        #pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const int row = wr + (lane & 15), cc = 2 * h + (lane >> 4);
+            uint32_t w[4];
+            ldsm4(w, smem_u32(A + row * 64 + ((cc ^ ((row >> 1) & 3)) << 4)));
+            #pragma unroll
+            for (int q = 0; q < 2; q++) {
+                ah[2 * h + q] = __byte_perm(w[q], w[2 + q], 0x7531);
+                al[2 * h + q] = __byte_perm(w[q], w[2 + q], 0x6420) ^ 0x80808080u;
+                sa[q] += two(w[q]) + two(w[2 + q]);
+                any |= w[q] | w[2 + q];
+            }
+        }
+        if (CTX && __all_sync(0xffffffff, any == 0)) continue; // see s_dot
+        blocks++;
+        #pragma unroll
+        for (int n2 = 0; n2 < 2; n2++) {
+            uint32_t bh[2][2], bl[2][2];
+            #pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int col = wc + n2 * 16 + (lane & 7) + ((lane >> 4) & 1) * 8, cc = 2 * h + ((lane >> 3) & 1);
+                uint32_t w[4];
+                ldsm4(w, smem_u32(B + col * 64 + ((cc ^ ((col >> 1) & 3)) << 4)));
+                #pragma unroll
+                for (int q = 0; q < 2; q++) {
+                    bh[q][h] = __byte_perm(w[2 * q], w[2 * q + 1], 0x7531);
+                    bl[q][h] = __byte_perm(w[2 * q], w[2 * q + 1], 0x6420) ^ 0x80808080u;
+                    sb[2 * n2 + q] += two(w[2 * q]) + two(w[2 * q + 1]);
+                }
+            }
+            #pragma unroll
+            for (int q = 0; q < 2; q++) {
+                const int n = 2 * n2 + q;
+                mma_s8(acc[0][n], ah, bh[q][0], bh[q][1]);
+                mma_s8(acc[1][n], ah, bl[q][0], bl[q][1]);
+                mma_s8(acc[1][n], al, bh[q][0], bh[q][1]);
+                mma_s8(acc[2][n], al, bl[q][0], bl[q][1]);
+            }
+        }
+    }
+    cp_wait<0>();
+    __syncthreads(); // the tiles are no longer needed: the results take their place, written by whole lines, the scores tile after tile (16 KB in one piece)
+    int16_t* tile = (int16_t*)smem;
+    #pragma unroll
+    for (int i = 0; i < 2; i++) { sa[i] += __shfl_xor_sync(0xffffffff, sa[i], 1); sa[i] += __shfl_xor_sync(0xffffffff, sa[i], 2); }
+    #pragma unroll
+    for (int n = 0; n < 4; n++) { sb[n] += __shfl_xor_sync(0xffffffff, sb[n], 1); sb[n] += __shfl_xor_sync(0xffffffff, sb[n], 2); }
+    const long long kc = (long long)(blocks * 32) * 16384;
+    #pragma unroll
+    for (int n = 0; n < 4; n++) {
+        const int sbc[2] = {__shfl_sync(0xffffffff, sb[n], 2 * t * 4), __shfl_sync(0xffffffff, sb[n], (2 * t + 1) * 4)};
+        const int col = wc + n * 8 + 2 * t;
+        #pragma unroll
+        for (int rh = 0; rh < 2; rh++) {
+            const int row = wr + g + 8 * rh;
+            int16_t v[2];
+            #pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const int i = rh * 2 + e;
+                const long long z = (long long)acc[0][n][i] * 65536 + (long long)acc[1][n][i] * 256 + acc[2][n][i] + ((long long)sa[rh] + sbc[e]) * 128 - kc;
+                v[e] = round_sat(z, m, s);
+            }
+            *(short2*)(tile + row * AT_N + col) = make_short2(v[0], v[1]);
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int k = 0; k < AT_M / 16; k++) {
+        const int row = (tid >> 5) + 16 * k, col = lane * 4;
+        if (br + row >= M) break;
+        const short4 v = *(const short4*)(tile + row * AT_N + col);
+        if (!CTX) *(short4*)(S + (size_t)blockIdx.z * sg + j.B + ((size_t)tr * nc + tc) * (AT_M * AT_N) + row * AT_N + col) = v;
+        else if (bc + col < N) *(short4*)(out + qrow(br + row) + bc + col) = v;
+    }
+}
+
+// The context for at most 16 rows a sequence (a step of a generation: one token): one warp would walk the whole context alone, so the warps of a block share the keys and
+// add their exact partial sums. A block computes 16 rows x 32 columns.
+#define ONE_WARPS 16
+__global__ void __launch_bounds__(ONE_WARPS * 32) s_ctx_one(const AttnJob* jobs, int njobs, int16_t* S, size_t sg, int16_t* out, int g0, int ratio, int hd, int dq, int m, int s) {
+    __shared__ long long part[16 * 32];
+    const int grp = g0 + blockIdx.z;
+    const AttnJob j = jobs[blockIdx.y];
+    const int M = ratio * j.b, N = hd, K = j.Tk, c0 = blockIdx.x * 32;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int16_t* Sg = S + (size_t)blockIdx.z * sg + j.S;
+    part[threadIdx.x] = 0;
+    __syncthreads();
+    const int16_t* pa[2];
+    #pragma unroll
+    for (int r = 0; r < 2; r++) pa[r] = g + 8 * r >= M ? nullptr : Sg + (size_t)(g + 8 * r) * j.Ts;
+    const int16_t* pb[4];
+    #pragma unroll
+    for (int n = 0; n < 4; n++) pb[n] = c0 + n * 8 + g >= N ? nullptr : j.V + (size_t)(grp * hd + c0 + n * 8 + g) * j.cap;
+    int acc[3][4][4];
+    #pragma unroll
+    for (int p = 0; p < 3; p++)
+        #pragma unroll
+        for (int n = 0; n < 4; n++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) acc[p][n][e] = 0;
+    long long sa[2] = {0, 0}, sb[4] = {0, 0, 0, 0};
+    int blocks = 0;
+    for (int k0 = warp * 32; k0 < K; k0 += ONE_WARPS * 32) {
+        uint32_t ah[4], al[4], any = 0;
+        #pragma unroll
+        for (int q = 0; q < 4; q++) {
+            const int kb = k0 + 4 * t + 16 * (q >> 1);
+            ah[q] = 0; al[q] = 0x80808080u;
+            if (kb < K && pa[q & 1]) bytes4(pa[q & 1] + kb, ah[q], al[q], sa[q & 1]);
+            any |= ah[q] | (al[q] ^ 0x80808080u);
+        }
+        if (__all_sync(0xffffffff, any == 0)) continue;
+        blocks++;
+        #pragma unroll
+        for (int n = 0; n < 4; n++) {
+            uint32_t bh[2] = {0, 0}, bl[2] = {0x80808080u, 0x80808080u};
+            #pragma unroll
+            for (int q = 0; q < 2; q++) {
+                const int kb = k0 + 4 * t + 16 * q;
+                if (kb < K && pb[n]) bytes4(pb[n] + kb, bh[q], bl[q], sb[n]);
+            }
+            mma_s8(acc[0][n], ah, bh[0], bh[1]);
+            mma_s8(acc[1][n], ah, bl[0], bl[1]);
+            mma_s8(acc[1][n], al, bh[0], bh[1]);
+            mma_s8(acc[2][n], al, bl[0], bl[1]);
+        }
+    }
+    if (blocks) { // the same for the whole warp
+        #pragma unroll
+        for (int r = 0; r < 2; r++) { sa[r] += __shfl_xor_sync(0xffffffff, sa[r], 1); sa[r] += __shfl_xor_sync(0xffffffff, sa[r], 2); }
+        #pragma unroll
+        for (int n = 0; n < 4; n++) { sb[n] += __shfl_xor_sync(0xffffffff, sb[n], 1); sb[n] += __shfl_xor_sync(0xffffffff, sb[n], 2); }
+        const long long kc = (long long)(blocks * 32) * 16384;
+        #pragma unroll
+        for (int n = 0; n < 4; n++)
+            #pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const long long sbc = __shfl_sync(0xffffffff, sb[n], (2 * t + e) * 4);
+                #pragma unroll
+                for (int rh = 0; rh < 2; rh++) {
+                    const int i = rh * 2 + e;
+                    const long long z = (long long)acc[0][n][i] * 65536 + (long long)acc[1][n][i] * 256 + acc[2][n][i] + (sa[rh] + sbc) * 128 - kc;
+                    atomicAdd((unsigned long long*)&part[(g + 8 * rh) * 32 + n * 8 + 2 * t + e], (unsigned long long)z);
+                }
+            }
+    }
+    __syncthreads();
+    const int row = threadIdx.x >> 5, col = c0 + lane;
+    if (row < M && col < N) out[(size_t)(j.row0 + row / ratio) * dq + (size_t)(grp * ratio + row % ratio) * hd + col] = round_sat(part[threadIdx.x], m, s);
+}
+
+// The largest difference to the best score whose weight is not cut to zero: ((d * m + half) >> s) < EXP_CUT.
+static int softmax_reach(int m, int s) {
+    if (m == 0 || s > 31) return 65535; // d * m < 2^31: the index is 0 for every d
+    const long long most = ((long long)EXP_CUT << s) - (1LL << (s - 1)) - 1;
+    return (int)std::min<long long>(65535, most / m);
+}
+
+// softmax_kernel for a row that sees the keys 0..=its own position (causal) or all of them; the end of the row (padding included) becomes 0.
+// The weight never grows with the distance d to the best score, so two limits replace most of the arithmetic without changing a value: beyond `reach` the weight is 0;
+// beyond `far` (found once per row) the rounded probability is 0. The division is a multiplication by the inverse of the sum, corrected to the exact quotient.
+// Rows start on 64 bytes and are padded to 32 values: a thread takes four values at a time.
+//   TILED: the scores come from B, stored by tiles of AT_M rows x AT_N keys (s_dot_tiled); otherwise from the row of S itself, which the weights replace.
+//   KEEP: the row stays in shared memory (up to SM_KEEP values), so the memory of the card is read once instead of three times.
+// `m` is at most 32767 and `s` at most 31, so the index fits in 32 bits.
+#define SM_KEEP 20480
+template <bool TILED, bool KEEP, int NT>
+__global__ void __launch_bounds__(NT) s_softmax(const AttnJob* jobs, int njobs, int16_t* S, size_t sg, const int16_t* B, size_t bg, int ratio, uint32_t m, uint32_t s, int causal, int reach) {
+    extern __shared__ __align__(8) int16_t kept[];
+    __shared__ uint32_t tab[256];
+    __shared__ int top_p[NT / 32];
+    __shared__ long long sum_p[NT / 32];
+    __shared__ int top_s, far_s;
+    __shared__ unsigned long long sum_s, inv_s;
+    const AttnJob j = jobs[find_job(jobs, njobs, (int)blockIdx.x, &AttnJob::fm)];
+    const int row = blockIdx.x - j.fm;
+    int16_t* o = S + (size_t)blockIdx.z * sg + j.S + (size_t)row * j.Ts;
+    const int16_t* in = TILED ? B + (size_t)blockIdx.z * bg + j.B + (size_t)(row / AT_M) * ((j.Tk + AT_N - 1) / AT_N) * (AT_M * AT_N) + (row % AT_M) * AT_N : o;
+    const int seen = causal ? j.from + row / ratio + 1 : j.Tk;
+    const int lane = threadIdx.x & 31, wp = threadIdx.x >> 5, i0 = threadIdx.x * 4;
+    auto card = [&](int i) { return *(const short4*)(TILED ? in + (size_t)(i / AT_N) * (AT_M * AT_N) + i % AT_N : in + i); };
+    #pragma unroll
+    for (int i = threadIdx.x; i < 256; i += NT) tab[i] = (uint32_t)EXP2_Q30[i];
+    const uint32_t half = 1u << (s - 1);
+    auto weight = [&](int d) { // d <= reach
+        const uint32_t idx = ((uint32_t)d * m + half) >> s;
+        return tab[idx & 255] >> (idx >> 8);
+    };
+    int top = -32768;
+    for (int i = i0; i < seen; i += NT * 4) {
+        const short4 v = card(i);
+        const int left = seen - i;
+        if (KEEP) *(short4*)(kept + i) = v;
+        const int a = max((int)v.x, left > 1 ? (int)v.y : -32768), b = max(left > 2 ? (int)v.z : -32768, left > 3 ? (int)v.w : -32768);
+        top = max(top, max(a, b));
+    }
+    for (int d = 16; d > 0; d >>= 1) top = max(top, __shfl_xor_sync(0xffffffff, top, d));
+    if (lane == 0) top_p[wp] = top;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int t = top_p[0];
+        for (int w = 1; w < NT / 32; w++) t = max(t, top_p[w]);
+        top_s = t;
+    }
+    __syncthreads();
+    top = top_s;
+    long long sum = 0;
+    for (int i = i0; i < seen; i += NT * 4) {
+        const short4 v = KEEP ? *(const short4*)(kept + i) : card(i);
+        const int left = seen - i, d[4] = {top - v.x, top - v.y, top - v.z, top - v.w};
+        if (min(min(d[0], d[1]), min(d[2], d[3])) > reach) continue;
+        #pragma unroll
+        for (int h = 0; h < 4; h += 2) { // two weights are at most 2^31
+            const uint32_t a = h < left && d[h] <= reach ? weight(d[h]) : 0, b = h + 1 < left && d[h + 1] <= reach ? weight(d[h + 1]) : 0;
+            sum += a + b;
+        }
+    }
+    for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, d);
+    if (lane == 0) sum_p[wp] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned long long t = 0;
+        for (int w = 0; w < NT / 32; w++) t += sum_p[w];
+        sum_s = t;
+        inv_s = ~0ULL / (2 * t); // t >= 2^30, the weight of the best score
+        int lo = -1, hi = reach; // the last distance whose probability is at least half a unit
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) >> 1;
+            if (2 * ((unsigned long long)weight(mid) * 32767) >= t) lo = mid; else hi = mid - 1;
+        }
+        far_s = lo;
+    }
+    __syncthreads();
+    const unsigned long long sm = sum_s, inv = inv_s;
+    const int far = far_s;
+    for (int i = i0; i < j.Ts; i += NT * 4) {
+        int16_t p[4] = {0, 0, 0, 0};
+        const int left = seen - i;
+        if (left > 0) {
+            const short4 v = KEEP ? *(const short4*)(kept + i) : card(i);
+            const int d[4] = {top - v.x, top - v.y, top - v.z, top - v.w};
+            if (min(min(d[0], d[1]), min(d[2], d[3])) <= far) {
+                #pragma unroll
+                for (int e = 0; e < 4; e++)
+                    if (e < left && d[e] <= far) {
+                        // floor(n / 2sm), n < 2^48: n * floor((2^64 - 1) / 2sm) / 2^64 is the quotient or one less
+                        const unsigned long long n = (unsigned long long)weight(d[e]) * 65534 + sm;
+                        unsigned long long q = __umul64hi(n, inv);
+                        if (n - q * (2 * sm) >= 2 * sm) q++;
+                        p[e] = (int16_t)q;
+                    }
+            }
+        }
+        *(short4*)(o + i) = make_short4(p[0], p[1], p[2], p[3]);
+    }
+}
+
+__global__ void k_rope_pos(const int16_t* x, int16_t* out, const int* pos, int cols, int hd, const int16_t* cs, const int16_t* sn, size_t pairs) {
+    const size_t f = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (f >= pairs) return;
+    const int half = hd / 2;
+    const size_t base = f / half * hd;
+    const int i = (int)(f % half);
+    const size_t t = (size_t)pos[base / cols];
+    const long long a = x[base + i], b = x[base + half + i], c = cs[t * half + i], d = sn[t * half + i];
+    out[base + i] = sat16(rhu(a * c - b * d, 14));
+    out[base + half + i] = sat16(rhu(b * c + a * d, 14));
+}
+
+struct MoveJob { const int16_t* src; int16_t* dst; int n; };
+__global__ void s_moves(const MoveJob* jobs) {
+    const MoveJob j = jobs[blockIdx.x];
+    for (int i = threadIdx.x; i < j.n; i += blockDim.x) j.dst[i] = j.src[i];
+}
+
+// nodes of one level: the first child of a job may be the subtree that was waiting at this level (pend >= 0: its place in hashes)
+struct SNodeJob { size_t in, out; const uint32_t* pend; size_t first, pairs; };
+__global__ void __launch_bounds__(128) s_nodes(const SNodeJob* jobs, int njobs, size_t total, B3Key key, uint32_t* nodes) {
+    const size_t g = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (g >= total) return;
+    int lo = 0, hi = njobs - 1;
+    while (lo < hi) { const int mid = (lo + hi + 1) >> 1; if (jobs[mid].first <= g) lo = mid; else hi = mid - 1; }
+    const SNodeJob jb = jobs[lo];
+    const size_t i = g - jb.first, sh = jb.pend ? 1 : 0;
+    const uint32_t* l = (jb.pend && i == 0) ? jb.pend : nodes + (jb.in + 2 * i - sh) * 8;
+    const uint32_t* r = nodes + (jb.in + 2 * i + 1 - sh) * 8;
+    uint32_t blk[16], res[8];
+    #pragma unroll
+    for (int t = 0; t < 8; t++) { blk[t] = l[t]; blk[8 + t] = r[t]; }
+    b3_compress(key.w, blk, 0u, 0u, 64u, B3_DKM | B3_CHUNK_START | B3_CHUNK_END | B3_ROOT, res);
+    #pragma unroll
+    for (int t = 0; t < 8; t++) nodes[(jb.out + i) * 8 + t] = res[t];
+}
+struct StoreJob { size_t node; uint32_t* dst; };
+__global__ void s_store(const StoreJob* jobs, int n, const uint32_t* nodes) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    #pragma unroll
+    for (int t = 0; t < 8; t++) jobs[i].dst[t] = nodes[jobs[i].node * 8 + t];
+}
+
+// how the products of an attention are computed (never changes a value): tiled = s_dot_tiled, for many rows; cols: the warps of a block of the scores share their rows (few rows, many keys)
+struct DotPlan { bool tiled, cols; };
+static DotPlan dot_plan(int ratio, int rows, int hd) { const int M = ratio * rows; return {M >= 48 && hd % 32 == 0, M <= 16}; }
+struct SState { Buf pos, jobs, S, B, up; std::vector<int> fs, fc, fm, tk; std::vector<size_t> sg, bg; int rows = 0, most = 0; }; // what a block needs besides the arena
+static std::map<Ctx*, SState*> s_states;
+static std::mutex s_mu;
+static SState* sstate(Ctx* c) { std::lock_guard<std::mutex> g(s_mu); SState*& s = s_states[c]; if (!s) s = new SState(); return s; }
+
+extern "C" {
+
+void vearl_i16_s_free(void* p, void* sp) {
+    Seq* q = (Seq*)sp;
+    if (!q) return;
+    cudaSetDevice(((Ctx*)p)->dev);
+    if (q->mem) cudaFree(q->mem);
+    delete q;
+}
+
+// frees what the blocks used (called with the model)
+void vearl_i16_s_drop(void* p) {
+    Ctx* c = (Ctx*)p;
+    std::lock_guard<std::mutex> g(s_mu);
+    auto it = s_states.find(c);
+    if (it == s_states.end()) return;
+    cudaSetDevice(c->dev);
+    for (Buf* b : {&it->second->pos, &it->second->jobs, &it->second->S, &it->second->B, &it->second->up}) if (b->p) cudaFree(b->p);
+    delete it->second;
+    s_states.erase(it);
+}
+
+void* vearl_i16_s_open(void* p, int nops, int nattn, const int* dk, int cap) {
+    Ctx* c = (Ctx*)p;
+    if (cudaSetDevice(c->dev) != cudaSuccess) return nullptr;
+    Seq* q = new Seq();
+    q->nops = nops; q->nattn = nattn; q->cap = up(cap, 32);
+    q->dk.assign(dk, dk + nattn);
+    size_t n = 0;
+    for (int a = 0; a < nattn; a++) n += 2 * (size_t)up(dk[a], 32) * q->cap;
+    const size_t bytes = n * 2 + (size_t)nops * 2048 + (size_t)nops * SLV * 32;
+    if (cudaMalloc(&q->mem, bytes) != cudaSuccess) { cudaGetLastError(); q->mem = nullptr; vearl_i16_s_free(p, q); return nullptr; }
+    int16_t* at = (int16_t*)q->mem;
+    for (int a = 0; a < nattn; a++) {
+        const size_t one = (size_t)up(dk[a], 32) * q->cap;
+        q->K.push_back(at); q->V.push_back(at + one);
+        at += 2 * one;
+    }
+    q->res = at;
+    q->F = (uint32_t*)(at + (size_t)nops * 1024);
+    q->have.assign(nops, 0);
+    return q;
+}
+
+// A block: `total` values of arena, R rows (tokens and positions), n sequences with b[i] rows from position from[i], one after the other.
+int vearl_i16_s_begin(void* p, size_t total, const int* tokens, const int* pos, int R, int n, void** seqs, const int* b, const int* from, const int* heads, const int* kv, const int* hd) {
+    Ctx* c = (Ctx*)p;
+    if (vearl_i16_r_begin(p, total, tokens, R)) return -1;
+    SState* st = sstate(c);
+    if (st->pos.need((size_t)R * 4)) return -1;
+    CK(cudaMemcpyAsync(st->pos.p, pos, (size_t)R * 4, cudaMemcpyHostToDevice));
+    const int na = n ? ((Seq*)seqs[0])->nattn : 0;
+    std::vector<AttnJob> jobs((size_t)na * n);
+    st->fs.assign(na, 0); st->fc.assign(na, 0); st->fm.assign(na, 0); st->sg.assign(na, 0); st->bg.assign(na, 0); st->tk.assign(na, 0);
+    st->rows = st->most = 0; // the fewest rows of a sequence decide the shape of the tiles (its result does not depend on it)
+    for (int i = 0; i < n; i++) st->rows = i ? std::min(st->rows, b[i]) : b[i];
+    for (int a = 0; a < na; a++) {
+        int row0 = 0;
+        const int ratio = heads[a] / kv[a];
+        for (int i = 0; i < n; i++) {
+            Seq* q = (Seq*)seqs[i];
+            const int M = ratio * b[i], Tk = from[i] + b[i], Ts = up(Tk, 32);
+            const DotPlan pl = dot_plan(ratio, st->rows, hd[a]);
+            const int rs = pl.tiled ? AT_M : dot_rows(pl.cols), cs = pl.tiled ? AT_N : dot_cols(pl.cols), rc = pl.tiled ? AT_M : dot_rows(false), cc = pl.tiled ? AT_N : dot_cols(false);
+            if (Tk > q->cap) return -1;
+            q->hd.resize(na); q->hd[a] = hd[a];
+            jobs[(size_t)a * n + i] = {q->K[a], q->V[a], st->sg[a], st->bg[a], row0, b[i], from[i], Tk, Ts, q->cap, q->dk[a], st->fs[a], st->fc[a], st->fm[a]};
+            st->fs[a] += (M + rs - 1) / rs * ((Tk + cs - 1) / cs); st->fc[a] += (M + rc - 1) / rc * ((hd[a] + cc - 1) / cc); st->fm[a] += M;
+            st->tk[a] = std::max(st->tk[a], Ts); st->most = std::max(st->most, b[i]);
+            st->sg[a] += (size_t)M * Ts;
+            if (pl.tiled) st->bg[a] += (size_t)up(M, AT_M) * up(Tk, AT_N);
+            row0 += b[i];
+        }
+    }
+    if (!jobs.empty()) {
+        if (st->jobs.need(jobs.size() * sizeof(AttnJob))) return -1;
+        CK(cudaMemcpyAsync(st->jobs.p, jobs.data(), jobs.size() * sizeof(AttnJob), cudaMemcpyHostToDevice));
+    }
+    return 0;
+}
+
+int vearl_i16_s_rope(void* p, size_t x, size_t out, int rows, int cols, int hd, int cs, int sn) {
+    Ctx* c = (Ctx*)p;
+    const size_t pairs = (size_t)rows * cols / hd * (hd / 2);
+    k_rope_pos<<<nb(pairs), 256>>>(AR(x), AR(out), (const int*)sstate(c)->pos.p, cols, hd, TAB(cs), TAB(sn), pairs);
+    CK(cudaGetLastError());
+    return 0;
+}
+
+int vearl_i16_s_attn(void* p, int a, int n, int R, size_t q, size_t k, size_t v, size_t out, int heads, int kv, int hd, const int* ms, int causal) {
+    Ctx* c = (Ctx*)p;
+    SState* st = sstate(c);
+    const AttnJob* jobs = (const AttnJob*)st->jobs.p + (size_t)a * n;
+    const int dk = kv * hd, dq = heads * hd, ratio = heads / kv;
+    s_put<<<nb((size_t)R * dk), 256>>>(jobs, n, AR(k), AR(v), (size_t)R * dk, dk, hd);
+    CK(cudaGetLastError());
+    const size_t sg = st->sg[a], budget = (size_t)128 << 20; // values of the scores held at once: 256 MB, or one group
+    const int G = (int)std::max<size_t>(1, std::min<size_t>(kv, budget / std::max<size_t>(sg, 1)));
+    const size_t bg = st->bg[a];
+    if (st->S.need((size_t)G * sg * 2) || (bg && st->B.need((size_t)G * bg * 2))) return -1;
+    int16_t *S = (int16_t*)st->S.p, *B = (int16_t*)st->B.p;
+    const int reach = softmax_reach(ms[2], ms[3]);
+    // d * m < 2^31: from a shift of 32 on, the index is 0 for every d, as with a multiplier of 0
+    const uint32_t sm = ms[3] > 31 ? 0 : ms[2], ss = ms[3] > 31 ? 1 : ms[3];
+    const DotPlan pl = dot_plan(ratio, st->rows, hd);
+    for (int g0 = 0; g0 < kv; g0 += G) {
+        const unsigned gz = (unsigned)std::min(G, kv - g0);
+        const dim3 ds((unsigned)st->fs[a], 1, gz), dm((unsigned)st->fm[a], 1, gz), dc((unsigned)st->fc[a], 1, gz);
+        if (pl.tiled) s_dot_tiled<false><<<ds, 512>>>(jobs, n, AR(q), B, bg, AR(out), g0, ratio, hd, dq, ms[0], ms[1]);
+        else if (pl.cols) s_dot<false, true><<<ds, 128>>>(jobs, n, AR(q), S, sg, AR(out), g0, ratio, hd, dq, ms[0], ms[1]);
+        else s_dot<false, false><<<ds, 128>>>(jobs, n, AR(q), S, sg, AR(out), g0, ratio, hd, dq, ms[0], ms[1]);
+        CK(cudaGetLastError());
+        const int tk = st->tk[a];
+        const size_t keep = (size_t)tk * 2;
+        if (pl.tiled && tk > SM_KEEP) s_softmax<true, false, 256><<<dm, 256>>>(jobs, n, S, sg, B, bg, ratio, sm, ss, causal, reach);
+        else if (pl.tiled && tk > 2048) s_softmax<true, true, 256><<<dm, 256, keep>>>(jobs, n, S, sg, B, bg, ratio, sm, ss, causal, reach);
+        else if (pl.tiled) s_softmax<true, true, 128><<<dm, 128, keep>>>(jobs, n, S, sg, B, bg, ratio, sm, ss, causal, reach);
+        else if (tk > SM_KEEP) s_softmax<false, false, 256><<<dm, 256>>>(jobs, n, S, sg, B, bg, ratio, sm, ss, causal, reach);
+        else if (tk > 2048) s_softmax<false, true, 256><<<dm, 256, keep>>>(jobs, n, S, sg, B, bg, ratio, sm, ss, causal, reach);
+        else s_softmax<false, true, 128><<<dm, 128, keep>>>(jobs, n, S, sg, B, bg, ratio, sm, ss, causal, reach);
+        CK(cudaGetLastError());
+        if (ratio * st->most <= 16 && tk > 256) s_ctx_one<<<dim3((hd + 31) / 32, n, gz), ONE_WARPS * 32>>>(jobs, n, S, sg, AR(out), g0, ratio, hd, dq, ms[4], ms[5]);
+        else if (pl.tiled) s_dot_tiled<true><<<dc, 512>>>(jobs, n, AR(q), S, sg, AR(out), g0, ratio, hd, dq, ms[4], ms[5]);
+        else s_dot<true, false><<<dc, 128>>>(jobs, n, AR(q), S, sg, AR(out), g0, ratio, hd, dq, ms[4], ms[5]);
+        CK(cudaGetLastError());
+    }
+    return 0;
+}
+
+// The rows of this block into the Merkle trees: for the sequence i and the operation k, lens[i * nops + k] values of the arena from offs[i * nops + k].
+int vearl_i16_s_commit(void* p, int n, void** seqs, const size_t* offs, const size_t* lens) {
+    Ctx* c = (Ctx*)p;
+    SState* st = sstate(c);
+    std::vector<MoveJob> mv1, mv2;
+    std::vector<LeafJob> leaf;
+    std::vector<std::vector<SNodeJob>> lv(SLV);
+    std::vector<size_t> lv_tot(SLV, 0);
+    std::vector<StoreJob> store;
+    size_t leaves = 0, nodes = 0;
+    for (int i = 0; i < n; i++) {
+        Seq* q = (Seq*)seqs[i];
+        for (int k = 0; k < q->nops; k++) {
+            const size_t len = lens[(size_t)i * q->nops + k];
+            if (!len) continue;
+            const int16_t* d = c->arena + offs[(size_t)i * q->nops + k];
+            int16_t* res = q->res + (size_t)k * 1024;
+            const size_t h = q->have[k], r = h % 1024;
+            size_t N = h / 1024;
+            q->have[k] = h + len;
+            if (r + len < 1024) { mv1.push_back({d, res + r, (int)len}); continue; }
+            const size_t cnt = (r + len) / 1024, rest = (r + len) % 1024;
+            size_t in = nodes;
+            nodes += cnt;
+            if (r) {
+                mv1.push_back({d, res + r, (int)(1024 - r)});
+                leaf.push_back({(size_t)res / 2, 1024, leaves, in, 0});
+            }
+            const size_t direct = cnt - (r ? 1 : 0);
+            if (direct) leaf.push_back({(size_t)(d + (r ? 1024 - r : 0)) / 2, direct * 1024, leaves + (r ? 1 : 0), in + (r ? 1 : 0), 0});
+            if (rest) mv2.push_back({d + len - rest, res, (int)rest});
+            leaves += cnt;
+            // the number of a chunk in its tensor is part of its hash
+            for (size_t x = leaf.size() - (r ? 1 : 0) - (direct ? 1 : 0); x < leaf.size(); x++) leaf[x].chunk0 = N + (leaf[x].dst - in);
+            size_t cl = cnt;
+            for (int l = 0; l < SLV && cl; l++) {
+                uint32_t* F = q->F + ((size_t)k * SLV + l) * 8;
+                const size_t pd = N & 1, t = pd + cl, pairs = t / 2;
+                if (t & 1) store.push_back({in + cl - 1, F});
+                if (!pairs) break;
+                lv[l].push_back({in, nodes, pd ? F : nullptr, lv_tot[l], pairs});
+                lv_tot[l] += pairs;
+                in = nodes; nodes += pairs; cl = pairs; N >>= 1;
+            }
+        }
+    }
+    // one upload for all the lists
+    std::vector<uint8_t> host;
+    auto put = [&](const void* d, size_t bytes) { const size_t at = (host.size() + 15) / 16 * 16; host.resize(at + bytes); if (bytes) memcpy(host.data() + at, d, bytes); return at; };
+    const size_t a1 = put(mv1.data(), mv1.size() * sizeof(MoveJob)), a2 = put(mv2.data(), mv2.size() * sizeof(MoveJob)), al = put(leaf.data(), leaf.size() * sizeof(LeafJob)), as = put(store.data(), store.size() * sizeof(StoreJob));
+    std::vector<size_t> av(SLV, 0);
+    for (int l = 0; l < SLV; l++) av[l] = put(lv[l].data(), lv[l].size() * sizeof(SNodeJob));
+    if (host.empty()) return 0;
+    if (st->up.need(host.size() * 2) || c->nodes.need(std::max<size_t>(nodes, 1) * 32)) return -1;
+    CK(cudaMemcpyAsync(st->up.p, host.data(), host.size(), cudaMemcpyHostToDevice));
+    const uint8_t* dev = (const uint8_t*)st->up.p;
+    B3Key lk, nk;
+    b3_context_key("vearl/merkle/leaf/v1", lk.w);
+    b3_context_key("vearl/merkle/node/v1", nk.w);
+    uint32_t* nd = (uint32_t*)c->nodes.p;
+    if (!mv1.empty()) { s_moves<<<(unsigned)mv1.size(), 128>>>((const MoveJob*)(dev + a1)); CK(cudaGetLastError()); }
+    if (leaves) {
+        k_leaves<<<nb(leaves, 128), 128>>>((const int16_t*)nullptr, (const LeafJob*)(dev + al), (int)leaf.size(), leaves, lk, nd);
+        CK(cudaGetLastError());
+    }
+    for (int l = 0; l < SLV; l++) if (lv_tot[l]) {
+        s_nodes<<<nb(lv_tot[l], 128), 128>>>((const SNodeJob*)(dev + av[l]), (int)lv[l].size(), lv_tot[l], nk, nd);
+        CK(cudaGetLastError());
+    }
+    if (!store.empty()) { s_store<<<nb(store.size(), 128), 128>>>((const StoreJob*)(dev + as), (int)store.size(), nd); CK(cudaGetLastError()); }
+    if (!mv2.empty()) { s_moves<<<(unsigned)mv2.size(), 128>>>((const MoveJob*)(dev + a2)); CK(cudaGetLastError()); }
+    return 0;
+}
+
+// what the trees of a sequence need to be finished on the host: the unfinished chunks [nops][1024], the subtrees [nops][SLV][32 bytes], the values committed [nops]
+int vearl_i16_s_state(void* p, void* sp, int16_t* res, uint8_t* F, size_t* have) {
+    Ctx* c = (Ctx*)p;
+    Seq* q = (Seq*)sp;
+    CK(cudaSetDevice(c->dev));
+    CK(cudaMemcpy(res, q->res, (size_t)q->nops * 2048, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(F, q->F, (size_t)q->nops * SLV * 32, cudaMemcpyDeviceToHost));
+    memcpy(have, q->have.data(), (size_t)q->nops * sizeof(size_t));
+    return 0;
+}
+
+// The state of `s_state` put back into a sequence that has no row yet, and the keys and values of the first `rows` rows of another one: it goes on as if it had computed them.
+int vearl_i16_s_fork(void* p, void* dst, void* src, int rows, const int16_t* res, const uint8_t* F, const size_t* have) {
+    Ctx* c = (Ctx*)p;
+    Seq *d = (Seq*)dst, *s = (Seq*)src;
+    if (s->hd.empty() && s->nattn) return -1; // nothing was ever computed there
+    d->hd = s->hd;
+    if (rows > d->cap || rows > s->cap || d->nattn != s->nattn || d->nops != s->nops) return -1;
+    CK(cudaSetDevice(c->dev));
+    for (int a = 0; a < d->nattn; a++) {
+        const size_t hd = s->hd[a];
+        CK(cudaMemcpy2DAsync(d->K[a], d->cap * hd * 2, s->K[a], s->cap * hd * 2, rows * hd * 2, d->dk[a] / hd, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy2DAsync(d->V[a], (size_t)d->cap * 2, s->V[a], (size_t)s->cap * 2, (size_t)rows * 2, d->dk[a], cudaMemcpyDeviceToDevice));
+    }
+    CK(cudaMemcpy(d->res, res, (size_t)d->nops * 2048, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d->F, F, (size_t)d->nops * SLV * 32, cudaMemcpyHostToDevice));
+    d->have.assign(have, have + d->nops);
     return 0;
 }
 

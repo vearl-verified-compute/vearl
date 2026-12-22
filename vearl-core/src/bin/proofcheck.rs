@@ -62,7 +62,7 @@ fn main() {
     // every block, as a peer that syncs would receive it, must be the stored frame
     let (mut checked, mut cache) = (0usize, HashMap::new());
     for (i, buf) in frames(&args[2], height).enumerate() {
-        let b = &chain.blocks[i];
+        let b = &*chain.blocks.get(i).expect("a block");
         if cache.len() > 2 && b.proof.is_evicted() && !cache.contains_key(&(b.header.height / EPOCH_LEN)) {
             cache.clear(); // sequential walk: the epochs behind us are not needed again
         }

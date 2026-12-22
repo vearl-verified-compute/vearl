@@ -493,7 +493,7 @@ pub fn l2_id(client: &PubKey, nonce: u64, kernel: &Kernel, chunks: u32) -> JobId
     h("vearl/l2/v1", &[client, &nonce.to_le_bytes(), &bincode::serialize(kernel).unwrap(), &chunks.to_le_bytes()])
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum L2Status {
     Open,
     /// `at_ts`: timestamp of the block that carried the claim (start of the lease, `Timing::claim_lease_secs`)
@@ -504,7 +504,7 @@ pub enum L2Status {
     Expired,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct L2Job {
     pub client: PubKey,
     pub kernel: Kernel,

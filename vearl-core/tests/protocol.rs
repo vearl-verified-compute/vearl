@@ -333,6 +333,11 @@ fn fake_block(target: u64, ts: u64) -> Block {
     }
 }
 
+/// The difficulty rule on whole blocks.
+fn lwma(blocks: &[Block], fallback: u64) -> u64 {
+    lwma_next_target(&blocks.iter().map(vearl_core::blocks::Head::of).collect::<Vec<_>>(), fallback)
+}
+
 fn series(target: u64, solvetime: u64, n: usize) -> Vec<Block> {
     (0..n).map(|i| fake_block(target, 1_000 + i as u64 * solvetime)).collect()
 }
@@ -341,24 +346,24 @@ fn series(target: u64, solvetime: u64, n: usize) -> Vec<Block> {
 fn lwma_keeps_the_target_when_blocks_arrive_on_schedule() {
     let t = u64::MAX / 1000;
     let blocks = series(t, BLOCK_TIME, LWMA_N + 10);
-    assert_eq!(lwma_next_target(&blocks, 7), t, "block time = target => target unchanged");
-    assert_eq!(lwma_next_target(&blocks[..10], 7), 7, "incomplete window: fallback to the starting rule");
+    assert_eq!(lwma(&blocks, 7), t, "block time = target => target unchanged");
+    assert_eq!(lwma(&blocks[..10], 7), 7, "incomplete window: fallback to the starting rule");
 }
 
 #[test]
 fn lwma_reacts_in_the_right_direction_and_within_bounds() {
     let t = u64::MAX / 1000;
-    let slow = lwma_next_target(&series(t, 6 * BLOCK_TIME, LWMA_N + 10), 0);
+    let slow = lwma(&series(t, 6 * BLOCK_TIME, LWMA_N + 10), 0);
     assert!(slow > t && slow <= 2 * t, "blocks too slow => easier target (at most x2 per block)");
-    let fast = lwma_next_target(&series(t, 1, LWMA_N + 10), 0);
+    let fast = lwma(&series(t, 1, LWMA_N + 10), 0);
     assert!(fast < t && fast >= t / 2, "blocks too fast => harder target (at most /2 per block)");
     // extreme values: no overflow, lower bound respected
-    assert_eq!(lwma_next_target(&series(u64::MAX, 6 * BLOCK_TIME, LWMA_N + 10), 0), u64::MAX);
-    assert!(lwma_next_target(&series(1 << 16, 1, LWMA_N + 10), 0) >= 1 << 16);
+    assert_eq!(lwma(&series(u64::MAX, 6 * BLOCK_TIME, LWMA_N + 10), 0), u64::MAX);
+    assert!(lwma(&series(1 << 16, 1, LWMA_N + 10), 0) >= 1 << 16);
     // a timestamp that goes backwards does not blow up the computation (solve time bounded to >= 1)
     let mut weird = series(t, BLOCK_TIME, LWMA_N + 10);
     weird[LWMA_N + 5].header.timestamp = 500;
-    let _ = lwma_next_target(&weird, 0);
+    let _ = lwma(&weird, 0);
 }
 
 #[test]
@@ -381,7 +386,7 @@ fn lwma_recovers_after_a_hashrate_collapse() {
         intervals.push(dt);
         blocks.push(fake_block(target, ts));
         let ema = next_target(target, ts - last_ts);
-        target = lwma_next_target(&blocks, ema);
+        target = lwma(&blocks, ema);
         last_ts = ts;
     }
     let last = &intervals[total - 50..];

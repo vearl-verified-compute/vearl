@@ -86,10 +86,10 @@ fn msg_cost(m: &Msg) -> f64 {
     // An audit fetches thousands of chunks on one connection (one request each, answered from memory): those stay at 1. What reads the chain or
     // rebuilds proofs costs more, and the size of what is sent is bounded separately, in bytes (`queue_reply`).
     match m {
-        Msg::GetBlocks { .. } | Msg::GetHeaders { .. } => 10.0,
+        Msg::GetBlocks { .. } | Msg::GetHeaders { .. } | Msg::GetInferQuote { .. } => 10.0,
         Msg::PutJob { .. } | Msg::PutMlp { .. } | Msg::PutTiled { .. } | Msg::PutProg { .. } | Msg::PutProgMore { .. } | Msg::PutModel { .. } | Msg::PutProgRef { .. } | Msg::PutTiledStage { .. } => 3.0,
         Msg::GetOpsBox { .. } | Msg::GetOpsBoxZ { .. } | Msg::GetAccountProof(_) | Msg::GetProbe { .. } => 2.0,
-        Msg::NewBlock(_) | Msg::PutTiledDone { .. } => 3.0,
+        Msg::NewBlock(_) | Msg::LightBlock { .. } | Msg::GetBlock(_) | Msg::PutTiledDone { .. } => 3.0,
         Msg::NewTx(_) => 2.0,
         _ => 1.0,
     }
@@ -283,6 +283,15 @@ pub enum Msg {
     /// times it to know whether a miner can send the operations of a big job in reasonable time, directly or through a relay.
     GetProbe { bytes: u32, nonce: u64 },
     Probe(Vec<u8>),
+    /// A new block without what the receiver has already: its transactions by identifier (they went round before it), and the tile proof only when it cannot be rebuilt (a native block
+    /// is one computation on the matrices of its epoch, which every node holds). About 1 kB instead of 44. Only sent to a peer whose `Hello` says that it understands it (`LIGHT_TAG`).
+    LightBlock { header: Header, proof: Option<TileProof>, txs: Vec<Hash> },
+    /// The whole block, when some transactions of a `LightBlock` are not known here: answered with `NewBlock`.
+    GetBlock(Hash),
+    /// What a large-model job costs and what the executors that are there can take (`State::infer_quote`). A client that asks first does not leave its money in a job that nobody can be drawn for.
+    GetInferQuote { model: Hash, prompt: u32, new: u32, k: u8 },
+    InferQuote { floor: u64, most: u64 },
+    // NEW MESSAGES GO HERE, AT THE END: the position of a message is its number on the wire (`the_numbers_of_the_messages_do_not_move`)
 }
 
 /// Who a relayed request is for: a worker account, or the worker that holds a level 2 job.
@@ -661,6 +670,10 @@ struct Peer {
     work: u128,
     height: u64,
     sync: SyncMode,
+    /// This peer showed a block dated too far ahead of our clock: when to ask it again (`too_early`).
+    ask_at: Option<u64>,
+    /// It understands `LightBlock`.
+    light: bool,
     /// Bytes of replies queued for this connection and not written yet (see `queue_reply`).
     queued: Arc<AtomicUsize>,
     /// Handle to close the socket when the node is stopped.
@@ -684,7 +697,9 @@ pub struct Node {
     results: HashMap<JobId, (Arc<Vec<i32>>, Hash)>,
     worker: Option<WorkerCfg>,
     me: Option<PubKey>,
-    store: Option<Store>,
+    /// height of the chain when the state file was last written, and whether it is being written
+    checkpoint_at: u64,
+    checkpoint_busy: Arc<AtomicBool>,
     /// Pinned peer keys (address -> expected static key).
     pins: HashMap<String, [u8; 32]>,
     seen: HashSet<Hash>,
@@ -906,14 +921,6 @@ struct MlpRun {
 }
 
 /// Disk persistence: append-only file of blocks (u32 LE length + bincode), replayed at startup.
-struct Store {
-    path: PathBuf,
-    /// (offset in the file, header hash) of every block written, in order
-    frames: Vec<(u64, Hash)>,
-    /// length of the file after the last block written
-    end: u64,
-}
-
 #[derive(Clone, Copy, Default)]
 pub struct WorkerCfg {
     /// TEST ONLY: the worker cheats (wrong result on one entry; for inference: wrong GEMM at layer 1)
@@ -968,7 +975,7 @@ pub fn submit_block(sh: &Shared, b: Block) -> Result<(), String> {
     n.chain.validate_and_apply_at(b.clone(), now_secs())?;
     persist(&mut n);
     prune_mempool(&mut n);
-    broadcast(&n, None, &Msg::NewBlock(b));
+    broadcast_block(&n, None, b);
     sh.cancel.store(true, Ordering::SeqCst);
     Ok(())
 }
@@ -1174,15 +1181,12 @@ pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
     raise_backlog(&listener);
     let addr = listener.local_addr()?.to_string();
     let mut chain = Chain::from_config(&cfg.genesis);
-    let store = match cfg.data_dir.as_ref() {
-        Some(d) => {
-            let _ = std::fs::create_dir_all(d);
-            let path = d.join("chain.bin");
-            let (frames, end) = load_chain(&mut chain, &path).map_err(|e| io::Error::new(e.kind(), format!("{}: the end of the block file cannot be set aside safely, free some disk space and start again ({e})", path.display())))?;
-            Some(Store { path, frames, end })
-        }
-        None => None,
-    };
+    if let Some(d) = cfg.data_dir.as_ref() {
+        let _ = std::fs::create_dir_all(d);
+        let full = std::env::var("VEARL_FULL_REPLAY").is_ok_and(|v| v == "1");
+        open_store(&mut chain, d, full, crate::blocks::KEEP_WHOLE).map_err(|e| io::Error::new(e.kind(), format!("{}: the block file cannot be opened, or its end cannot be set aside safely; free some disk space and start again ({e})", d.display())))?;
+    }
+    let checkpoint_at = chain.height();
     let keys = match &cfg.data_dir {
         Some(d) => Keys::load_or_create(&d.join("node.key")),
         None => Keys::generate(),
@@ -1216,7 +1220,8 @@ pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
             results: HashMap::new(),
             worker: cfg.worker,
             me: cfg.mine_key.as_ref().map(pubkey),
-            store,
+            checkpoint_at,
+            checkpoint_busy: Arc::new(AtomicBool::new(false)),
             pins,
             seen: HashSet::new(),
             data_dir: cfg.data_dir.clone(),
@@ -1251,7 +1256,7 @@ pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
         native_work: AtomicBool::new(true),
         index: Mutex::new(crate::index::Index::default()),
         cache: Mutex::new(HashMap::new()),
-        node_id: rand::random(),
+        node_id: (LIGHT_TAG << 40) | (rand::random::<u64>() >> 24),
         listen: Mutex::new(Some(addr.clone())),
         genesis_hash: genesis_hash(&cfg.genesis),
         stop: AtomicBool::new(false),
@@ -1327,6 +1332,17 @@ pub fn spawn_node(cfg: NodeConfig) -> io::Result<NodeHandle> {
                     let mut n = sh.node.relock();
                     let ts = now_secs().max(n.chain.tip_ts() + 1);
                     evict_stuck(&mut n, ts, &[0u8; 32]);
+                }
+                {
+                    let mut n = sh.node.relock();
+                    let now = now_secs();
+                    let due: Vec<u64> = n.peers.iter().filter(|(_, p)| p.ask_at.is_some_and(|t| t <= now)).map(|(id, _)| *id).collect();
+                    for id in due {
+                        if let Some(p) = n.peers.get_mut(&id) {
+                            p.ask_at = None;
+                        }
+                        maybe_sync(&mut n, id);
+                    }
                 }
                 let (todo, mut out_ips, out_count, has_known) = {
                     let n = sh.node.relock();
@@ -1480,7 +1496,7 @@ fn peer_loop(sh: Arc<Shared>, stream: TcpStream, dialed: Option<String>) {
             }
         }
         match &m {
-            Msg::Hello { genesis, height, work, listen, .. } => {
+            Msg::Hello { genesis, height, work, listen, node_id } => {
                 if *genesis != sh.genesis_hash {
                     break;
                 }
@@ -1522,7 +1538,7 @@ fn peer_loop(sh: Arc<Shared>, stream: TcpStream, dialed: Option<String>) {
                         save_known(&n);
                     }
                 }
-                n.peers.insert(id, Peer { tx: tx.clone(), addr: addr.clone(), listen: dial_addr, key: remote, outbound, ip, score: 0, work: *work, height: *height, sync: SyncMode::Idle, queued: queued.clone(), kill: kill.as_ref().and_then(|k| k.try_clone().ok()) });
+                n.peers.insert(id, Peer { tx: tx.clone(), addr: addr.clone(), listen: dial_addr, key: remote, outbound, ip, score: 0, work: *work, height: *height, sync: SyncMode::Idle, ask_at: None, light: node_id >> 40 == LIGHT_TAG, queued: queued.clone(), kill: kill.as_ref().and_then(|k| k.try_clone().ok()) });
                 peer_id = Some(id);
                 let _ = reader.set_read_timeout(None);
                 let _ = tx.try_send(Msg::GetPeers);
@@ -1801,7 +1817,7 @@ fn client_reply(sh: &Arc<Shared>, m: &Msg) -> Option<Msg> {
     let mut n = sh.node.relock();
     let _held = LockTimer::new("client request");
     match m {
-        Msg::GetServed(_) | Msg::GetRep(_) | Msg::GetStatus | Msg::FeeBeacon(_) | Msg::GetAccount(_) | Msg::NewTx(_) | Msg::PutJob { .. } | Msg::GetJob(_) | Msg::GetResult(_) | Msg::PutMlp { .. } | Msg::GetMlp(_) | Msg::GetLayer { .. } | Msg::PutTiled { .. } | Msg::GetTiled(_) | Msg::GetTiledGroup { .. } | Msg::PutProg { .. } | Msg::GetProg(_) | Msg::GetOp { .. } | Msg::GetL2(_) | Msg::GetL2Chunk { .. } | Msg::GetInferSpan { .. } | Msg::GetInferGen(_) | Msg::GetInfer(_) | Msg::PutProgMore { .. } | Msg::PutModel { .. } | Msg::HasModel { .. } | Msg::PutProgRef { .. } | Msg::PutTiledStage { .. } | Msg::PutTiledDone { .. } | Msg::GetTiledProduct { .. } | Msg::GetTiledSum { .. } | Msg::GetHeaders { .. } | Msg::GetAccountProof(_) | Msg::GetOpsBox { .. } => on_msg_reply(sh, &mut n, m),
+        Msg::GetServed(_) | Msg::GetRep(_) | Msg::GetStatus | Msg::FeeBeacon(_) | Msg::GetAccount(_) | Msg::NewTx(_) | Msg::PutJob { .. } | Msg::GetJob(_) | Msg::GetResult(_) | Msg::PutMlp { .. } | Msg::GetMlp(_) | Msg::GetLayer { .. } | Msg::PutTiled { .. } | Msg::GetTiled(_) | Msg::GetTiledGroup { .. } | Msg::PutProg { .. } | Msg::GetProg(_) | Msg::GetOp { .. } | Msg::GetL2(_) | Msg::GetL2Chunk { .. } | Msg::GetInferSpan { .. } | Msg::GetInferGen(_) | Msg::GetInfer(_) | Msg::GetInferQuote { .. } | Msg::PutProgMore { .. } | Msg::PutModel { .. } | Msg::HasModel { .. } | Msg::PutProgRef { .. } | Msg::PutTiledStage { .. } | Msg::PutTiledDone { .. } | Msg::GetTiledProduct { .. } | Msg::GetTiledSum { .. } | Msg::GetHeaders { .. } | Msg::GetAccountProof(_) | Msg::GetOpsBox { .. } => on_msg_reply(sh, &mut n, m),
         _ => None,
     }
 }
@@ -1956,6 +1972,10 @@ fn on_msg_reply(sh: &Arc<Shared>, n: &mut Node, m: &Msg) -> Option<Msg> {
                 kernel: j.kernel.clone(),
             },
             None => Msg::Ack { ok: false, info: "unknown job".into() },
+        }),
+        Msg::GetInferQuote { model, prompt, new, k } => Some(match n.chain.state.infer_quote(model, *prompt as usize, *new, *k) {
+            Ok((floor, most)) => Msg::InferQuote { floor, most },
+            Err(info) => Msg::Ack { ok: false, info },
         }),
         Msg::GetInfer(id) => Some(match n.chain.state.infer.get(id) {
             Some(j) => Msg::InferInfo { status: j.status.name().to_string(), root: j.status.agreed_root(), tokens: j.n_tokens, model: j.model, workers: j.status.executors(), gen: j.gen, eos: j.eos },
@@ -2131,6 +2151,45 @@ fn on_msg_reply(sh: &Arc<Shared>, n: &mut Node, m: &Msg) -> Option<Msg> {
         }),
         _ => None,
     }
+}
+
+/// The first 24 bits of the `node_id` of a node that understands `LightBlock` (earlier nodes draw the whole number at random, and nobody reads it). A peer that is taken for one by chance
+/// (once in 16 million) refuses the message and the connection is made again with other numbers.
+pub const LIGHT_TAG: u64 = 0x5645_4C;
+
+fn broadcast_block(n: &Node, except: Option<u64>, b: Block) {
+    let light = n.peers.iter().any(|(id, p)| p.light && Some(*id) != except).then(|| {
+        let proof = (!matches!(b.header.class, WorkClass::Native)).then(|| b.proof.clone());
+        Msg::LightBlock { header: b.header.clone(), proof, txs: b.txs.iter().map(|t| t.id()).collect() }
+    });
+    let whole = Msg::NewBlock(b);
+    for (_, p) in n.peers.iter().filter(|(id, _)| Some(**id) != except) {
+        let _ = p.tx.try_send(light.as_ref().filter(|_| p.light).unwrap_or(&whole).clone());
+    }
+}
+
+/// The block of a `LightBlock` that follows our last block; `None` when a transaction is missing here.
+fn whole_block(n: &Node, header: Header, proof: Option<TileProof>, ids: &[Hash]) -> Result<Option<Block>, String> {
+    if ids.len() > MAX_BLOCK_TXS {
+        return Err("too many transactions in a block".into());
+    }
+    let mut txs = Vec::with_capacity(ids.len());
+    if !ids.is_empty() {
+        let have: HashMap<Hash, &SignedTx> = n.mempool.iter().map(|t| (t.id(), t)).collect();
+        for id in ids {
+            match have.get(id) {
+                Some(t) => txs.push((*t).clone()),
+                None => return Ok(None),
+            }
+        }
+    }
+    let proof = match (proof, &header.class) {
+        (Some(p), _) => p,
+        (None, WorkClass::Native) if (header.ti.max(header.tj) as usize) < n.chain.params.tiles() => TileProof::evicted(header.ti, header.tj),
+        _ => return Err("a block without its proof".into()),
+    };
+    let b = Block { header, proof, txs };
+    Ok(Some(n.chain.full_block(&b, &mut HashMap::new()).into_owned()))
 }
 
 fn broadcast(n: &Node, except: Option<u64>, m: &Msg) {
@@ -2351,100 +2410,92 @@ fn maybe_sync(n: &mut Node, id: u64) {
     }
 }
 
-/// Writes one block, returns the bytes written.
-fn write_frame(f: &mut File, b: &Block) -> io::Result<u64> {
-    let bytes = bincode::serialize(b).map_err(ioerr)?;
-    f.write_all(&(bytes.len() as u32).to_le_bytes())?;
-    f.write_all(&bytes)?;
-    Ok(4 + bytes.len() as u64)
-}
-
-/// Replays the block file: returns the position of every block that replays and where the last one ends. What follows (a write cut short by a crash or a full
-/// disk) is NOT thrown away: it is first copied to `chain.rejected-<time>` and only then cut off; if it cannot be copied the node does not start. On
-/// 2026-11-19 a full disk left a partial block in the file, the node went on writing after it, and the next start silently erased 30 hours of the testnet.
-fn load_chain(chain: &mut Chain, path: &PathBuf) -> io::Result<(Vec<(u64, Hash)>, u64)> {
-    let Ok(mut f) = File::open(path) else { return Ok((vec![], 0)) };
-    let mut ok_bytes = 0u64;
-    let mut frames = Vec::new();
-    loop {
-        let mut l = [0u8; 4];
-        if f.read_exact(&mut l).is_err() {
-            break;
+/// Opens the block file of `dir` and brings the chain to its end. The blocks below the checkpoint this node wrote (`blocks::Checkpoint`) are taken as they were verified;
+/// the others are validated again. What follows the last good block (a write cut short by a crash or a full disk) is NOT thrown away: it is first copied to
+/// `chain.rejected-<time>` and only then cut off; if it cannot be copied the node does not start. On 2026-11-19 a full disk left a partial block in the file, the node
+/// went on writing after it, and the next start silently erased 30 hours of the testnet.
+pub fn open_store(chain: &mut Chain, dir: &std::path::Path, full_replay: bool, whole: usize) -> io::Result<()> {
+    use crate::blocks::{read_file, Blocks, Checkpoint};
+    let path = dir.join("chain.bin");
+    let (mut end, mut at) = (0u64, vec![]);
+    let genesis = chain.state.chain_id;
+    if !full_replay && path.exists() {
+        let resumed = Checkpoint::load(dir, &genesis).and_then(|c| {
+            let Some((c, index)) = c else { return Ok(None) };
+            let (blocks, places) = Blocks::from_index(&index).map_err(|e| e.to_string())?;
+            // the file must still hold the last block of the checkpoint where the index says
+            let last = places.last().ok_or("an empty checkpoint")?.0;
+            let mut held = None;
+            let _ = read_file(&path, last, |b, _| std::mem::replace(&mut held, Some(b.header.hash())).is_none());
+            if held != Some(c.tip) {
+                return Err("the block file does not hold the blocks of the state file".to_string());
+            }
+            let mut n = 0;
+            let after = read_file(&path, last, |_, _| { n += 1; n == 1 }).map_err(|e| e.to_string())?;
+            chain.resume(c, blocks)?;
+            Ok(Some((places, after)))
+        });
+        match resumed {
+            Ok(Some((p, e))) => {
+                eprintln!("[store] {} blocks taken from the state file, the next ones are verified again", p.len());
+                (at, end) = (p, e);
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("[store] {e}: every block is verified again"),
         }
-        let len = u32::from_le_bytes(l) as usize;
-        if len > MAX_MSG {
-            break;
-        }
-        let mut buf = vec![0u8; len];
-        if f.read_exact(&mut buf).is_err() {
-            break;
-        }
-        let Ok(b) = bincode::deserialize::<Block>(&buf) else { break };
-        let hash = b.header.hash();
-        if chain.validate_and_apply(b).is_err() {
-            break;
-        }
-        frames.push((ok_bytes, hash));
-        ok_bytes += 4 + len as u64;
     }
-    let total = f.metadata()?.len();
-    if total > ok_bytes {
+    chain.blocks.attach(&path, at, end, whole)?;
+    let mut places = vec![];
+    let end = read_file(&path, end, |b, pos| {
+        let epoch = b.header.height / crate::state::EPOCH_LEN;
+        if b.proof.is_evicted() && b.header.height == chain.height() {
+            chain.native_committed(epoch); // the proof is made from these matrices, and so is its verification just after
+        }
+        let b = chain.full_block(&b, &mut HashMap::new()).into_owned();
+        let ok = chain.validate_and_apply(b).is_ok();
+        if ok {
+            places.push(pos);
+            chain.blocks.note_stored(pos);
+        }
+        ok
+    })?;
+    let total = std::fs::metadata(&path)?.len();
+    if total > end {
         let side = path.with_extension(format!("rejected-{}", now_secs()));
-        f.seek(SeekFrom::Start(ok_bytes))?;
+        let mut f = File::open(&path)?;
+        f.seek(SeekFrom::Start(end))?;
         let saved = File::create(&side).and_then(|mut out| io::copy(&mut f, &mut out).and_then(|_| out.sync_all()));
         if let Err(e) = saved {
             let _ = std::fs::remove_file(&side);
             return Err(e);
         }
-        eprintln!("[store] WARNING: {} bytes after block {} do not replay: saved to {}, then removed from the block file", total - ok_bytes, frames.len(), side.display());
-        OpenOptions::new().write(true).open(path)?.set_len(ok_bytes)?;
+        eprintln!("[store] WARNING: {} bytes after block {} do not replay: saved to {}, then removed from the block file", total - end, chain.height(), side.display());
+        OpenOptions::new().write(true).open(&path)?.set_len(end)?;
     }
-    Ok((frames, ok_bytes))
+    chain.blocks.set_end(end);
+    Ok(())
 }
 
-/// Writes the new blocks. After a reorganisation only the end of the file is touched (the abandoned blocks are cut off, the new ones appended): the whole
-/// chain used to be rewritten next to itself for a one-block reorganisation, which needs as much free disk as the chain is large.
+/// Blocks between two state files.
+const CHECKPOINT_EVERY: u64 = 1024;
+
 fn persist(n: &mut Node) {
-    let Some(st) = n.store.as_mut() else { return };
-    let blocks = &n.chain.blocks;
-    let mut keep = st.frames.len().min(blocks.len());
-    while keep > 0 && st.frames[keep - 1].1 != blocks[keep - 1].header.hash() {
-        keep -= 1;
-    }
-    if keep == st.frames.len() && keep == blocks.len() {
+    n.chain.blocks.persist();
+    let Some(dir) = n.data_dir.clone() else { return };
+    let h = n.chain.height();
+    if h < n.checkpoint_at + CHECKPOINT_EVERY || n.checkpoint_busy.swap(true, Ordering::SeqCst) {
         return;
     }
-    let start = st.frames.get(keep).map_or(st.end, |f| f.0);
-    let mut cache = HashMap::new();
-    let mut added = Vec::new();
-    let res = (|| -> io::Result<u64> {
-        let mut f = OpenOptions::new().create(true).write(true).open(&st.path)?;
-        f.set_len(start)?;
-        f.seek(SeekFrom::Start(start))?;
-        let mut end = start;
-        for b in &blocks[keep..] {
-            let len = write_frame(&mut f, &n.chain.full_block(b, &mut cache))?;
-            added.push((end, b.header.hash()));
-            end += len;
-        }
-        f.sync_data()?;
-        Ok(end)
-    })();
-    st.frames.truncate(keep);
-    match res {
-        Ok(end) => {
-            st.frames.extend(added);
-            st.end = end;
-        }
-        Err(e) => {
-            // a block cut short must never stay in the file: whatever is written after it would be lost at the next start
-            if let Ok(f) = OpenOptions::new().write(true).open(&st.path) {
-                let _ = f.set_len(start);
+    n.checkpoint_at = h;
+    let (made, busy) = (n.chain.checkpoint(), n.checkpoint_busy.clone());
+    std::thread::spawn(move || {
+        if let Some((c, index)) = made {
+            if let Err(e) = c.save(&dir, &index) {
+                eprintln!("[store] the state file was not written ({e}): the next start verifies more blocks");
             }
-            st.end = start;
-            eprintln!("[store] write failed: {e} (the block file stops at block {keep}; it is completed when there is room again)");
         }
-    }
+        busy.store(false, Ordering::SeqCst);
+    });
 }
 
 fn adopt_tip_changed(sh: &Shared, n: &mut Node) {
@@ -2494,28 +2545,40 @@ fn on_msg(sh: &Arc<Shared>, n: &mut Node, id: u64, m: Msg) -> Result<(), String>
             }
         },
         Msg::NewBlock(b) => {
-            if !n.seen.insert(b.header.hash()) {
-                return Ok(()); // already seen: not revalidated (avoids duplicated work on gossip)
+            if fresh(n, id, &b.header) {
+                on_new_block(sh, n, id, b)?;
             }
-            if n.seen.len() > 4096 {
-                n.seen.clear();
+        }
+        Msg::LightBlock { header, proof, txs } => {
+            if !fresh(n, id, &header) {
+                return Ok(());
             }
-            let (h, tip, my_h) = (b.header.height, n.chain.tip_hash(), n.chain.height());
-            if h == my_h && b.header.prev == tip {
-                n.chain.validate_and_apply_at(b.clone(), now_secs()).map_err(|e| format!("invalid block: {e}"))?;
-                if let Some(p) = n.peers.get_mut(&id) {
-                    p.height = h + 1;
-                    p.work = n.chain.total_work();
+            if header.height != n.chain.height() || header.prev != n.chain.tip_hash() {
+                late_or_fork(n, id, header.height);
+                return Ok(());
+            }
+            let hash = header.hash();
+            match whole_block(n, header, proof, &txs)? {
+                Some(b) => on_new_block(sh, n, id, b)?,
+                None => {
+                    n.seen.remove(&hash); // the whole block comes
+                    if let Some(p) = n.peers.get(&id) {
+                        let _ = p.tx.try_send(Msg::GetBlock(hash));
+                    }
                 }
-                adopt_tip_changed(sh, n);
-                broadcast(n, Some(id), &Msg::NewBlock(b));
-            } else if h >= my_h {
-                // late or fork: note that this peer probably has more work and synchronise
-                if let Some(p) = n.peers.get_mut(&id) {
-                    p.work = p.work.max(n.chain.total_work() + 1);
-                    p.height = p.height.max(h + 1);
+            }
+        }
+        Msg::GetBlock(hash) => {
+            if n.peers.get(&id).map_or(true, |p| p.queued.load(Ordering::SeqCst) > OUT_QUEUE_MAX) {
+                return Err("the peer does not read its replies".into());
+            }
+            // one of the last ones: this is only asked right after a `LightBlock`
+            let len = n.chain.blocks.len();
+            let at = (len.saturating_sub(16)..len).rev().find(|h| n.chain.blocks.head(*h).is_some_and(|x| x.hash == hash));
+            if let Some(b) = at.and_then(|h| n.chain.blocks.get(h).map(|b| n.chain.full_block(&b, &mut HashMap::new()).into_owned())) {
+                if let Some(p) = n.peers.get(&id) {
+                    let _ = queue_reply(&p.tx, &p.queued, Msg::NewBlock(b));
                 }
-                maybe_sync(n, id);
             }
         }
         Msg::Blocks(v) => on_blocks(sh, n, id, v)?,
@@ -2582,7 +2645,7 @@ fn on_msg(sh: &Arc<Shared>, n: &mut Node, id: u64, m: Msg) -> Result<(), String>
         Msg::MlpInfo { .. } | Msg::LayerData { .. } | Msg::Rep { .. } | Msg::GetRep(_) | Msg::GetServed(_) | Msg::Served { .. } => {}
         Msg::PutTiled { .. } | Msg::GetTiled(_) | Msg::GetTiledGroup { .. } | Msg::TiledInfo { .. } | Msg::TiledGroup { .. } => {}
         Msg::PutProg { .. } | Msg::GetProg(_) | Msg::GetOp { .. } | Msg::ProgInfo { .. } | Msg::OpData { .. } => {}
-        Msg::GetL2(_) | Msg::GetL2Chunk { .. } | Msg::L2Info { .. } | Msg::L2ChunkData { .. } | Msg::GetInferSpan { .. } | Msg::InferSpan(_) | Msg::GetInferGen(_) | Msg::InferGen(_) | Msg::GetInfer(_) | Msg::InferInfo { .. } | Msg::PutProgMore { .. } => {}
+        Msg::GetL2(_) | Msg::GetL2Chunk { .. } | Msg::L2Info { .. } | Msg::L2ChunkData { .. } | Msg::GetInferSpan { .. } | Msg::InferSpan(_) | Msg::GetInferGen(_) | Msg::InferGen(_) | Msg::GetInfer(_) | Msg::GetInferQuote { .. } | Msg::InferQuote { .. } | Msg::InferInfo { .. } | Msg::PutProgMore { .. } => {}
         Msg::PutModel { .. } | Msg::HasModel { .. } | Msg::ModelHave { .. } | Msg::PutProgRef { .. } => {}
         Msg::PutTiledStage { .. } | Msg::PutTiledDone { .. } | Msg::GetTiledProduct { .. } | Msg::TiledProduct { .. } | Msg::GetTiledSum { .. } | Msg::TiledSum { .. } => {}
     }
@@ -2594,8 +2657,8 @@ fn on_msg(sh: &Arc<Shared>, n: &mut Node, id: u64, m: Msg) -> Result<(), String>
 fn sync_batch<T: Serialize>(n: &Node, from: usize, f: impl Fn(&Block) -> T) -> Vec<T> {
     let (mut out, mut bytes) = (Vec::new(), 0u64);
     let mut cache = HashMap::new(); // epoch matrices rebuilt for the old blocks of this batch (their proof is not kept in memory)
-    for b in n.chain.blocks.iter().skip(from).take(BATCH) {
-        let item = f(&n.chain.full_block(b, &mut cache));
+    for b in n.chain.blocks.iter_from(from).take(BATCH) {
+        let item = f(&n.chain.full_block(&b, &mut cache));
         let sz = bincode::serialized_size(&item).unwrap_or(u64::MAX);
         if !out.is_empty() && bytes.saturating_add(sz) > n.sync_budget {
             break;
@@ -2606,9 +2669,103 @@ fn sync_batch<T: Serialize>(n: &Node, from: usize, f: impl Fn(&Block) -> T) -> V
     out
 }
 
-fn on_blocks(sh: &Arc<Shared>, n: &mut Node, id: u64, v: Vec<Block>) -> Result<(), String> {
+/// First sight of a block announced by a peer, dated within the limit: to be looked at now.
+fn fresh(n: &mut Node, id: u64, h: &Header) -> bool {
+    let hash = h.hash();
+    if !n.seen.insert(hash) {
+        return false; // already seen: not revalidated (avoids duplicated work on gossip)
+    }
+    if n.seen.len() > 4096 {
+        n.seen.clear();
+    }
+    if too_early(h) {
+        n.seen.remove(&hash);
+        ask_again(n, id, h);
+        return false;
+    }
+    true
+}
+
+/// A block that does not follow our last one: this peer probably has more work, synchronise.
+fn late_or_fork(n: &mut Node, id: u64, height: u64) {
+    if height >= n.chain.height() {
+        let work = n.chain.total_work();
+        if let Some(p) = n.peers.get_mut(&id) {
+            p.work = p.work.max(work + 1);
+            p.height = p.height.max(height + 1);
+        }
+        maybe_sync(n, id);
+    }
+}
+
+fn on_new_block(sh: &Arc<Shared>, n: &mut Node, id: u64, b: Block) -> Result<(), String> {
+    let h = b.header.height;
+    if h != n.chain.height() || b.header.prev != n.chain.tip_hash() {
+        late_or_fork(n, id, h);
+        return Ok(());
+    }
+    n.chain.validate_and_apply_at(b.clone(), now_secs()).map_err(|e| format!("invalid block: {e}"))?;
+    if let Some(p) = n.peers.get_mut(&id) {
+        p.height = h + 1;
+        p.work = n.chain.total_work();
+    }
+    adopt_tip_changed(sh, n);
+    broadcast_block(n, Some(id), b);
+    Ok(())
+}
+
+/// Dated too far ahead of OUR clock to be accepted now. This says nothing against the peer that sent it: its clock may be a second ahead of ours. (Such a peer used to be banned for ten
+/// minutes, so a miner that dates its block at the very limit could make honest nodes ban one another.)
+fn too_early(h: &Header) -> bool {
+    h.timestamp > now_secs() + MAX_FUTURE
+}
+
+/// Asks the peer again when the block will be acceptable. Only for a block that is a few minutes ahead: a date in a distant future is not worth a reminder.
+fn ask_again(n: &mut Node, id: u64, h: &Header) {
+    let (t, work) = (h.timestamp, n.chain.total_work());
+    if let Some(p) = n.peers.get_mut(&id).filter(|_| t < now_secs() + 10 * MAX_FUTURE) {
+        p.ask_at = Some(p.ask_at.map_or(t - MAX_FUTURE, |x| x.min(t - MAX_FUTURE)));
+        p.work = p.work.max(work + 1);
+    }
+}
+
+/// The date of the next block. When the last block is dated far ahead, this date may be more than `HOLD` before the limit of our peers: we work on it all the same and publish the block
+/// when its time comes (`publishable`). The nodes used to stop until then: a miner that dated its blocks one minute ahead mined alone for the next six seconds.
+pub fn next_ts(chain: &Chain) -> u64 {
+    now_secs().max(chain.tip_ts() + 1)
+}
+/// Margin for the clocks of the peers, in seconds.
+const HOLD: u64 = 2;
+pub fn publishable(ts: u64) -> bool {
+    ts <= now_secs() + MAX_FUTURE - HOLD
+}
+/// Waits until a found block may be published, or until `stop`. When blocks are found faster than one per second, the date is what limits everybody: all the miners would publish in the same
+/// instant, once a second, and two halves of the network on two branches would grow at exactly the same speed without ever joining (seen in the tests: 250 blocks apart). So a block that
+/// had to wait leaves after a random delay: one side is first, and the other one takes its branch.
+pub fn wait_publishable(ts: u64, stop: impl Fn() -> bool) {
+    if publishable(ts) {
+        return;
+    }
+    while !publishable(ts) && !stop() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let until = Instant::now() + Duration::from_millis(rand::random::<u64>() % 700);
+    while Instant::now() < until && !stop() {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn on_blocks(sh: &Arc<Shared>, n: &mut Node, id: u64, mut v: Vec<Block>) -> Result<(), String> {
     let Some(p) = n.peers.get_mut(&id) else { return Ok(()) };
     let sync = std::mem::replace(&mut p.sync, SyncMode::Idle);
+    if let Some(i) = v.iter().position(|b| too_early(&b.header)) {
+        // what comes before is taken now, the rest is asked again when its time has come (a branch downloaded in several parts, from the start)
+        ask_again(n, id, &v[i].header);
+        v.truncate(i);
+        if v.is_empty() && !matches!(sync, SyncMode::Fork { .. }) {
+            return Ok(());
+        }
+    }
     match sync {
         SyncMode::Idle => Ok(()), // unsolicited
         SyncMode::Extend => {
@@ -2637,13 +2794,13 @@ fn on_blocks(sh: &Arc<Shared>, n: &mut Node, id: u64, v: Vec<Block>) -> Result<(
                 let _ = p.tx.try_send(Msg::GetBlocks { from: my_h });
             }
             let tip = n.chain.tip_hash();
-            broadcast(n, Some(id), &Msg::NewBlock(n.chain.blocks.last().unwrap().clone()));
+            broadcast_block(n, Some(id), n.chain.blocks.last().unwrap().clone());
             let _ = tip;
             Ok(())
         }
         SyncMode::Locate { from, step } => {
             // the batch must connect to OUR chain at height `from`; otherwise we step back further
-            let joins = |b: &Block| b.header.height == from && (from == 0 || n.chain.blocks.get(from as usize - 1).map(|m| m.header.hash()) == Some(b.header.prev));
+            let joins = |b: &Block| b.header.height == from && (from == 0 || n.chain.blocks.head(from as usize - 1).map(|m| m.hash) == Some(b.header.prev));
             match v.first() {
                 None => Err("peer has no blocks at the requested height".into()),
                 Some(b0) if joins(b0) => {
@@ -2693,7 +2850,7 @@ fn on_blocks(sh: &Arc<Shared>, n: &mut Node, id: u64, v: Vec<Block>) -> Result<(
 
 /// Peer chain received from `base`: skip the common prefix, then try the reorganisation (atomic, MESS included).
 fn finish_fork(sh: &Arc<Shared>, n: &mut Node, id: u64, base: u64, buf: Vec<Block>) -> Result<(), String> {
-    let common = buf.iter().enumerate().take_while(|(i, b)| n.chain.blocks.get(base as usize + i).map(|m| m.header.hash()) == Some(b.header.hash())).count();
+    let common = buf.iter().enumerate().take_while(|(i, b)| n.chain.blocks.head(base as usize + i).map(|m| m.hash) == Some(b.header.hash())).count();
     let fork_h = base + common as u64;
     let cand: Vec<Block> = buf.into_iter().skip(common).collect();
     if cand.is_empty() {
@@ -2703,7 +2860,7 @@ fn finish_fork(sh: &Arc<Shared>, n: &mut Node, id: u64, base: u64, buf: Vec<Bloc
     match n.chain.try_reorg(fork_h, cand, now, mess) {
         Ok(old) => {
             // transactions of the abandoned branch that the new chain did not include: to be put back into the mempool
-            let new_ids: HashSet<Hash> = n.chain.blocks[fork_h as usize..].iter().flat_map(|b| b.txs.iter().map(|t| t.id())).collect();
+            let new_ids: HashSet<Hash> = n.chain.blocks.iter_from(fork_h as usize).flat_map(|b| b.txs.iter().map(|t| t.id()).collect::<Vec<_>>()).collect();
             let orphaned: Vec<SignedTx> = old.iter().flat_map(|b| b.txs.iter().cloned()).filter(|t| !new_ids.contains(&t.id())).collect();
             let depth = old.len();
             adopt_tip_changed(sh, n);
@@ -2712,7 +2869,7 @@ fn finish_fork(sh: &Arc<Shared>, n: &mut Node, id: u64, base: u64, buf: Vec<Bloc
                 eprintln!("[node] reorganisation: {depth} block(s) abandoned, {readded} transaction(s) put back into the mempool");
             }
             if let Some(b) = n.chain.blocks.last().cloned() {
-                broadcast(n, Some(id), &Msg::NewBlock(b));
+                broadcast_block(n, Some(id), b);
             }
             Ok(())
         }
@@ -3467,13 +3624,7 @@ fn mining_loop(sh: Arc<Shared>, sk: SigningKey, use_gpu: bool, log: bool) {
             if sh.paused.load(Ordering::SeqCst) {
                 continue; // paused between the check above and the reset of `cancel`
             }
-            let ts = now_secs().max(n.chain.tip_ts() + 1);
-            if ts > now_secs() + MAX_FUTURE - 5 {
-                drop(_held);
-                drop(n);
-                thread::sleep(Duration::from_millis(200));
-                continue;
-            }
+            let ts = next_ts(&n.chain);
             slash_step(&mut n, &sk);
             evict_stuck(&mut n, ts, &miner);
             let t_ws = LockTimer::new("  of which worker_step");
@@ -3501,6 +3652,7 @@ fn mining_loop(sh: Arc<Shared>, sk: SigningKey, use_gpu: bool, log: bool) {
         };
         match mine_template(&tpl, &sk, txs, ts, Some(&sh.cancel), use_gpu, &mut cache) {
             Ok(out) => {
+                wait_publishable(ts, || sh.cancel.load(Ordering::SeqCst) || sh.stop.load(Ordering::SeqCst));
                 let mut n = sh.node.relock();
                 let _held = LockTimer::new("mined block: validation and application");
                 if n.chain.tip_hash() != tpl.prev {
@@ -3570,7 +3722,7 @@ fn mining_loop(sh: Arc<Shared>, sk: SigningKey, use_gpu: bool, log: bool) {
                         }
                         persist(&mut n);
                         prune_mempool(&mut n);
-                        broadcast(&n, None, &Msg::NewBlock(b));
+                        broadcast_block(&n, None, b);
                     }
                     Err(e) => eprintln!("[mine] block rejected by ourselves: {e}"),
                 }

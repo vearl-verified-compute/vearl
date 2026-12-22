@@ -1047,6 +1047,25 @@ fn run_cmd() {
             Msg::InferInfo { status, root, tokens, workers, .. } => println!("{status}: {tokens} tokens, trace root {:?}, executors {}", root.map(|r| hex(&r[..8])), workers.len()),
             m => println!("{m:?}"),
         },
+        "infer-json" => {
+            // infer-json NODE JOB : the state of a job on one line of JSON, for programs
+            let out = match request(node, &Msg::GetInfer(parse_pk(&a[2]))).expect("node") {
+                Msg::InferInfo { status, root, tokens, workers, gen, .. } => serde_json::json!({ "status": status, "root": root.map(|r| hex(&r)), "tokens": tokens, "max_new": gen, "executors": workers.iter().map(|w| hex(w)).collect::<Vec<_>>() }),
+                _ => serde_json::json!({ "status": "unknown" }),
+            };
+            println!("{out}");
+        }
+        "infer-quote" => {
+            // infer-quote NODE MODEL_ID PROMPT_TOKENS NEW_TOKENS K : one line of JSON, in VRL: the least escrow, and the largest one for which K executors have enough at stake now (0: none)
+            let m = Msg::GetInferQuote { model: parse_pk(&a[2]), prompt: a[3].parse().expect("tokens"), new: a[4].parse().expect("tokens"), k: a[5].parse().expect("2 or 3") };
+            let v = |x: u64| x as f64 / COIN as f64;
+            let out = match request(node, &m).expect("node") {
+                Msg::InferQuote { floor, most } => serde_json::json!({ "floor": v(floor), "most": v(most) }),
+                Msg::Ack { info, .. } => serde_json::json!({ "error": info }),
+                m => serde_json::json!({ "error": format!("{m:?}") }),
+            };
+            println!("{out}");
+        }
         "infer-advice" => {
             // infer-advice ESCROW_VRL : the number of executors and the moment to use a result (docs/24 section 17)
             let v: f64 = a[2].parse().unwrap_or_else(|_| panic!("infer-advice ESCROW_VRL"));

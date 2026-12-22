@@ -305,13 +305,14 @@ fn buried_proofs_leave_memory_and_come_back_byte_for_byte() {
     // rebuilt = what the miner built
     let mut cache = std::collections::HashMap::new();
     for (i, o) in originals.iter().enumerate() {
-        let full = chain.full_block(&chain.blocks[i], &mut cache);
+        let held = chain.blocks.get(i).unwrap();
+        let full = chain.full_block(&held, &mut cache);
         assert_eq!(bincode::serialize(&*full).unwrap(), bincode::serialize(o).unwrap(), "block {i}");
     }
     // a node that syncs gets valid blocks
     let mut other = new_chain();
     for i in 0..10 {
-        other.validate_and_apply(chain.full_block(&chain.blocks[i], &mut cache).into_owned()).unwrap();
+        other.validate_and_apply(chain.full_block(&chain.blocks.get(i).unwrap(), &mut cache).into_owned()).unwrap();
     }
     assert!(same_state(&chain, &other));
     // a block without its proof is refused, it is never accepted from the network

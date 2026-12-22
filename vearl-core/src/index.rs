@@ -51,6 +51,10 @@ pub struct Index {
     pub days: BTreeMap<u64, Day>,
     /// Newest last; capped at `RECENT_CAP`.
     pub recent: Vec<(JobId, &'static str, Event)>,
+    /// first 16 bytes of the id of a transaction -> its height
+    txs: HashMap<[u8; 16], u32>,
+    /// heights of the blocks with a transaction from or to an account, ascending
+    accounts: HashMap<PubKey, Vec<u32>>,
 }
 
 /// The job a transaction is about, and what it does to it. `None` for transfers.
@@ -132,17 +136,26 @@ impl Index {
     /// Brings the index up to the chain: only the new blocks are read; if the chain below the indexed part changed, everything is rebuilt.
     pub fn sync(&mut self, c: &Chain) {
         let len = c.blocks.len();
-        let consistent = self.done <= len && (self.done == 0 || c.blocks[self.done - 1].header.hash() == self.last);
+        let consistent = self.done <= len && (self.done == 0 || c.blocks.heads()[self.done - 1].hash == self.last);
         if !consistent {
             *self = Index::default();
         }
-        for b in &c.blocks[self.done..] {
-            self.add(b);
+        for b in c.blocks.iter_from(self.done) {
+            self.add(&b);
+            self.done += 1;
         }
-        self.done = len;
-        if let Some(b) = c.blocks.last() {
-            self.last = b.header.hash();
+        if let Some(h) = self.done.checked_sub(1).and_then(|i| c.blocks.head(i)) {
+            self.last = h.hash;
         }
+    }
+
+    /// The block that holds a transaction.
+    pub fn tx_height(&self, id: &Hash) -> Option<u32> {
+        self.txs.get(&id[..16]).copied()
+    }
+    /// The blocks with a transaction from or to an account, ascending.
+    pub fn account_heights(&self, pk: &PubKey) -> &[u32] {
+        self.accounts.get(pk).map_or(&[], |v| v)
     }
 
     /// Number of blocks indexed.
@@ -168,6 +181,14 @@ impl Index {
             self.jobs.entry(j).or_default().push(ev);
         }
         for t in &b.txs {
+            self.txs.insert(t.id()[..16].try_into().expect("16 bytes"), hd.height as u32);
+            let to = if let TxKind::Transfer { to, .. } = &t.tx.kind { Some(*to) } else { None };
+            for a in std::iter::once(t.tx.from).chain(to) {
+                let list = self.accounts.entry(a).or_default();
+                if list.last() != Some(&(hd.height as u32)) {
+                    list.push(hd.height as u32);
+                }
+            }
             day.fees += t.tx.fee as u128;
             if let TxKind::Transfer { amount, .. } = &t.tx.kind {
                 day.volume += *amount as u128;

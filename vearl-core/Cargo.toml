@@ -31,6 +31,14 @@ webpki-roots = { version = "0.26", optional = true }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 
 [[bin]]
+name = "vearl-engine"
+path = "src/bin/engine.rs"
+
+[[bin]]
+name = "vearl-storebench"
+path = "src/bin/storebench.rs"
+
+[[bin]]
 name = "devnet"
 path = "src/bin/devnet.rs"
 

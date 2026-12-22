@@ -91,6 +91,180 @@ fn partitioned_miners_converge_on_the_chain_with_most_work() {
     b.stop();
 }
 
+/// Two halves of a network that make a block at every second allowed by the dates (difficulty far too low for them) have the same work at every moment: they must join all the same.
+#[test]
+fn two_branches_limited_by_the_dates_join() {
+    let (a, b) = (node(vec![], Some(1)), node(vec![], Some(2)));
+    let full = |n: &NodeHandle| n.shared.node.lock().unwrap().chain.tip_ts() >= now_secs() + MAX_FUTURE - 5;
+    wait("both at the limit of the dates", 60, || full(&a) && full(&b));
+    b.connect(&a.addr);
+    let t = Instant::now();
+    wait("one chain", 90, || {
+        let h = a.height().min(b.height()) - 1;
+        block_hash_at(&a, h) == block_hash_at(&b, h)
+    });
+    eprintln!("joined after {:?}", t.elapsed());
+    a.stop();
+    b.stop();
+}
+
+/// A block dated a little too far ahead of our clock is not a fault: the clock of the peer may be a second ahead. It waits, the peer stays, and the block is taken when its time has come.
+#[test]
+fn a_block_from_a_clock_that_is_ahead_waits_and_its_sender_is_not_banned() {
+    let n = node(vec![], None);
+    let miner = SigningKey::from_bytes(&[9; 32]);
+    let mut local = Chain::from_config(&genesis());
+    let ts = now_secs() + MAX_FUTURE + 4;
+    let early = local.mine(&miner, WorkClass::Native, None, vec![], ts).unwrap().block;
+    local.validate_and_apply(early.clone()).unwrap();
+    let mut c = Conn::connect(&n.addr).unwrap();
+    c.set_timeout(Duration::from_secs(20));
+    c.send(&Msg::Hello { node_id: 4243, genesis: n.shared.genesis_hash, height: 0, work: 0, listen: None }).unwrap();
+    wait("the peer is known", 10, || n.peer_count() == 1);
+    let t = Instant::now();
+    c.send(&Msg::NewBlock(early.clone())).unwrap();
+    // the node asks for it again by itself, once it may be accepted
+    loop {
+        match c.recv().expect("the node closed the connection") {
+            Msg::GetBlocks { from } => {
+                let v = if from == 0 { vec![early.clone()] } else { vec![] };
+                c.send(&Msg::Blocks(v)).unwrap();
+                if from > 0 {
+                    break;
+                }
+            }
+            Msg::Ack { ok: false, info } => panic!("refused: {info}"),
+            _ => {}
+        }
+    }
+    assert!(t.elapsed() >= Duration::from_secs(2), "taken before its time");
+    assert_eq!((n.height(), n.peer_count()), (1, 1));
+    assert!(Conn::connect(&n.addr).is_ok(), "not banned");
+    n.stop();
+}
+
+/// The nodes used to stop mining, and to stop answering for their jobs, while the last block was dated close to the limit: one block dated a minute ahead stopped everybody else for six seconds.
+#[test]
+fn a_block_dated_at_the_limit_does_not_stop_the_other_miners() {
+    let n = node(vec![], None);
+    let mut local = Chain::from_config(&genesis());
+    let ts = now_secs() + MAX_FUTURE - 1;
+    let b = local.mine(&SigningKey::from_bytes(&[9; 32]), WorkClass::Native, None, vec![], ts).unwrap().block;
+    let t = Instant::now();
+    submit_block(&n.shared, b).unwrap();
+    // the next one, by a miner that connects now
+    let m = node(vec![n.addr.clone()], Some(3));
+    wait("the next block", 10, || n.height() >= 2);
+    assert!(t.elapsed() < Duration::from_millis(4500), "{:?}", t.elapsed());
+    m.stop();
+    n.stop();
+}
+
+/// The next message of the node that `f` wants.
+fn next(c: &mut Conn, mut f: impl FnMut(&Msg) -> bool) -> Msg {
+    loop {
+        let m = c.recv().expect("the node closed the connection");
+        if f(&m) {
+            return m;
+        }
+    }
+}
+
+fn peer(n: &NodeHandle, node_id: u64) -> Conn {
+    let mut c = Conn::connect(&n.addr).unwrap();
+    c.set_timeout(Duration::from_secs(10));
+    c.send(&Msg::Hello { node_id, genesis: n.shared.genesis_hash, height: 0, work: 0, listen: None }).unwrap();
+    c
+}
+
+const LIGHT_ID: u64 = LIGHT_TAG << 40 | 5;
+
+/// Between nodes that understand it, a block travels without its proof and its transactions. A node of an earlier version still receives the whole one.
+#[test]
+fn a_block_travels_light_and_whole_to_the_peers_of_an_earlier_version() {
+    let n = node(vec![], None);
+    let (mut new, mut old) = (peer(&n, LIGHT_ID), peer(&n, 77));
+    wait("both peers", 10, || n.peer_count() == 2);
+    let mut local = Chain::from_config(&genesis());
+    let (miner, alice) = (SigningKey::from_bytes(&[9; 32]), SigningKey::from_bytes(&[100; 32]));
+    let tx = SignedTx::new_on(&n.shared.genesis_hash, Tx { from: pubkey(&alice), nonce: 0, fee: COIN / 10, kind: TxKind::Transfer { to: [1; 32], amount: COIN } }, &alice);
+    let ts = local.tip_ts() + BLOCK_TIME;
+    let b = local.mine(&miner, WorkClass::Native, None, vec![tx.clone()], ts).unwrap().block;
+    submit_block(&n.shared, b.clone()).unwrap();
+    let whole = next(&mut old, |m| matches!(m, Msg::NewBlock(_) | Msg::LightBlock { .. }));
+    let light = next(&mut new, |m| matches!(m, Msg::NewBlock(_) | Msg::LightBlock { .. }));
+    let size = |m: &Msg| bincode::serialized_size(m).unwrap();
+    assert!(size(&light) * 20 < size(&whole), "{} and {} bytes", size(&light), size(&whole));
+    match (&whole, &light) {
+        (Msg::NewBlock(w), Msg::LightBlock { header, proof: None, txs }) => {
+            assert_eq!((w.header.hash(), header.hash()), (b.header.hash(), b.header.hash()));
+            assert_eq!(txs, &vec![tx.id()]);
+        }
+        m => panic!("{m:?}"),
+    }
+    // the whole one on request, proof included, identical to what the miner made
+    new.send(&Msg::GetBlock(b.header.hash())).unwrap();
+    match next(&mut new, |m| matches!(m, Msg::NewBlock(_))) {
+        Msg::NewBlock(w) => assert_eq!(bincode::serialize(&w).unwrap(), bincode::serialize(&b).unwrap()),
+        _ => unreachable!(),
+    }
+    n.stop();
+}
+
+/// The receiving side: the proof is rebuilt, a missing transaction makes the node ask for the whole block, and a light block goes through the same validation as a whole one.
+#[test]
+fn a_light_block_is_rebuilt_completed_when_needed_and_validated() {
+    let n = node(vec![], None);
+    let mut c = peer(&n, LIGHT_ID);
+    let mut local = Chain::from_config(&genesis());
+    let (miner, alice) = (SigningKey::from_bytes(&[9; 32]), SigningKey::from_bytes(&[100; 32]));
+    let light = |b: &Block| Msg::LightBlock { header: b.header.clone(), proof: None, txs: b.txs.iter().map(|t| t.id()).collect() };
+    let mut mine = |txs: Vec<SignedTx>| {
+        let ts = local.tip_ts() + BLOCK_TIME;
+        let b = local.mine(&miner, WorkClass::Native, None, txs, ts).unwrap().block;
+        local.validate_and_apply(b.clone()).unwrap();
+        b
+    };
+    let pay = |nonce| SignedTx::new_on(&n.shared.genesis_hash, Tx { from: pubkey(&alice), nonce, fee: COIN / 10, kind: TxKind::Transfer { to: [1; 32], amount: COIN } }, &alice);
+    c.send(&light(&mine(vec![]))).unwrap();
+    wait("an empty block", 10, || n.height() == 1);
+    // a transaction the node has
+    assert!(matches!(request(&n.addr, &Msg::NewTx(pay(0))).unwrap(), Msg::Ack { ok: true, .. }));
+    c.send(&light(&mine(vec![pay(0)]))).unwrap();
+    wait("a block whose transaction is known", 10, || n.height() == 2);
+    // one it has not
+    let b = mine(vec![pay(1)]);
+    c.send(&light(&b)).unwrap();
+    match next(&mut c, |m| matches!(m, Msg::GetBlock(_))) {
+        Msg::GetBlock(h) => assert_eq!(h, b.header.hash()),
+        _ => unreachable!(),
+    }
+    assert_eq!(n.height(), 2);
+    c.send(&Msg::NewBlock(b)).unwrap();
+    wait("the completed block", 10, || n.height() == 3);
+    // a header that lies about its result: refused, and the peer is cut
+    let mut bad = mine(vec![]);
+    bad.header.jackpot[0] ^= 1;
+    c.send(&light(&bad)).unwrap();
+    let t = Instant::now();
+    while c.recv().is_ok() {
+        assert!(t.elapsed() < Duration::from_secs(10), "connection not closed");
+    }
+    assert_eq!(n.height(), 3);
+    // a tile outside of the matrices must not make the node read outside of them
+    let mut c = peer(&n, LIGHT_ID + 1);
+    let mut bad = bad;
+    bad.header.ti = u32::MAX;
+    c.send(&light(&bad)).unwrap();
+    let t = Instant::now();
+    while c.recv().is_ok() {
+        assert!(t.elapsed() < Duration::from_secs(10), "connection not closed");
+    }
+    assert_eq!(n.height(), 3);
+    assert!(n.shared.node.lock().unwrap().chain.check_supply_invariant());
+    n.stop();
+}
+
 #[test]
 fn a_peer_sending_an_invalid_block_is_dropped_and_chain_is_unaffected() {
     let n = node(vec![], None); // passive node: its height only moves on what we send it
@@ -263,7 +437,7 @@ fn chain_survives_restart_from_disk_and_torn_writes_are_dropped() {
     let (h, hash) = {
         let n = a.shared.node.lock().unwrap();
         let h = n.chain.height();
-        (h, n.chain.blocks[h as usize - 1].header.hash())
+        (h, n.chain.blocks.heads()[h as usize - 1].hash)
     };
     // interrupted write: we append stray bytes at the end of the file
     {
@@ -1275,7 +1449,7 @@ fn serve_blocks(c: &mut Conn, peer: &Chain, until: impl Fn() -> bool) {
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(30) && !until() {
         if let Ok(Msg::GetBlocks { from }) = c.recv() {
-            let v: Vec<Block> = peer.blocks.iter().skip(from as usize).take(BATCH).cloned().collect();
+            let v: Vec<Block> = peer.blocks.iter_from(from as usize).take(BATCH).map(|b| b.into_owned()).collect();
             c.send(&Msg::Blocks(v)).unwrap();
         }
     }

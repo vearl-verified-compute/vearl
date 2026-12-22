@@ -44,7 +44,7 @@ fn light_client_follows_headers_and_verifies_a_balance_for_every_difficulty_rule
         let g = cfg(rule);
         let c = full_chain(&g, 45);
         let mut lc = LightClient::new(&g);
-        for b in &c.blocks {
+        for b in c.blocks.iter() {
             lc.apply(&b.header, &b.proof, None).unwrap_or_else(|e| panic!("{rule:?} height {}: {e}", b.header.height));
         }
         assert_eq!((lc.height(), lc.target, lc.work), (c.height(), c.target, c.total_work()), "{rule:?}: same target and same work as the full chain");
@@ -63,12 +63,12 @@ fn light_client_rejects_forged_headers() {
     let c = full_chain(&g, 12);
     let prefix = |k: usize| {
         let mut lc = LightClient::new(&g);
-        for b in &c.blocks[..k] {
+        for b in c.blocks.iter().take(k) {
             lc.apply(&b.header, &b.proof, None).unwrap();
         }
         lc
     };
-    let b = &c.blocks[8];
+    let b = &*c.blocks.get(8).unwrap();
     let cases: Vec<(&str, Box<dyn Fn(&mut Header, &mut TileProof)>)> = vec![
         ("falsified jackpot", Box::new(|h, _| h.jackpot[5] ^= 1)),
         ("target too easy", Box::new(|h, _| h.target = h.target.saturating_mul(2))),

@@ -14,12 +14,13 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const DRAW_DELAY: u64 = 2;
 /// Blocks of each of the commit and reveal phases (the seconds come from `Timing::infer_phase_secs`).
 pub const PHASE_BLOCKS: u64 = 30;
-/// Blocks a party has to make its move in a dispute.
-pub const MOVE_BLOCKS: u64 = 3;
+/// Each side of a duel has ONE clock for the whole dispute, like chess players, instead of a few blocks for each answer. With 3 blocks per answer, a cheater that also mines
+/// can win "by default": it builds a private branch in which the answer of its opponent never enters, once in 25 answers is enough (`tools/adversary_sim.py default`: 13 % of the disputes
+/// with 10 % of the mining power). With a clock the whole time left has to be stolen at once; and a side that delays every answer runs out of time instead of buying some.
+pub const CLOCK_BLOCKS: u64 = 180;
+/// ... and never less than this for one answer, whatever was used before.
+pub const CLOCK_FLOOR: u64 = 12;
 pub const MIN_STAKE: u64 = COIN;
-/// Public challenges one job accepts (audit 2026-12-21, B2): every lost challenge opens the window again, so without a limit a rich attacker could keep
-/// a result from being paid for ever. Two are enough: the first one can be wrong, the second one catches a result that a winning challenger got wrong too.
-pub const MAX_CHALLENGES: u8 = 2;
 pub const MAX_K: u8 = 3;
 /// Price of a billion multiply-accumulates of ONE execution (testnet value, to be set again on the mainnet from measured costs: a 4B
 /// model on 8 tokens is about 32 of them, a 6B protein model on 300 residues about 1,900).
@@ -31,9 +32,18 @@ pub fn floor_price(program: &Program, tokens: usize, k: u8) -> Result<u64, Strin
     Ok(MIN_ESCROW.saturating_add(gmacs.saturating_mul(k as u64).saturating_mul(PRICE_PER_GMAC)))
 }
 
+/// `floor_price` of a generation of version 2: one growing run on the prompt and the generated tokens, every row computed once.
+fn floor_price_gen_v2(program: &Program, prompt: usize, gen: u32, k: u8) -> Result<u64, String> {
+    let gmacs = program.macs_tail((prompt + gen as usize).saturating_sub(1), gen as usize)?.div_ceil(1_000_000_000);
+    Ok(MIN_ESCROW.saturating_add(gmacs.saturating_mul(k as u64).saturating_mul(PRICE_PER_GMAC)))
+}
+
 /// The least escrow of a generation job: the flat floor plus the compute of the `k` executions of a generation that runs all its `gen`
 /// steps (step `i` runs the program on the prompt and the `i` first generated tokens; there is no cache: every step recomputes the whole sequence).
 pub fn floor_price_gen(program: &Program, prompt: usize, gen: u32, k: u8) -> Result<u64, String> {
+    if program.version() == 2 {
+        return floor_price_gen_v2(program, prompt, gen, k);
+    }
     let mut macs: u64 = 0;
     for i in 0..gen as usize {
         macs = macs.saturating_add(program.macs_for(prompt + i)?);
@@ -45,6 +55,12 @@ pub const MAX_TRIES: u8 = 3;
 /// Longest sequence (prompt + generated tokens). The trace of one step of a 4B model is about 7.5 GB at 1,000 tokens (measured), and an executor of a
 /// generation holds two of them (the step before is reused), next to its 9 GB of weights: 1,024 is what a 40 GB machine serves.
 pub const MAX_SEQ: usize = 1024;
+/// The same limit for a program of version 2, whose tensors are never held together (docs/28); the Rope tables of a model may set a lower one.
+pub const MAX_SEQ_V2: usize = 32_768;
+
+pub fn max_seq(program: &Program) -> usize {
+    if program.version() == 2 { MAX_SEQ_V2 } else { MAX_SEQ }
+}
 pub const MAX_HISTORY_HASHES: u64 = 4096;
 
 /// A model listed in the genesis of the network.
@@ -54,14 +70,14 @@ pub struct ModelGenesis {
     pub weights_root: Hash,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ModelRec {
     pub program: Program,
     pub weights_root: Hash,
 }
 
 /// An executor: free bond, and the models it declared it can run.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Holder {
     pub bond: u64,
     pub models: BTreeSet<Hash>,
@@ -142,7 +158,7 @@ pub fn infer_gen_id(client: &PubKey, nonce: u64, model: &Hash, tokens: &[u32], n
     h("vearl/infer/gen-job/v1", &[client, &nonce.to_le_bytes(), model, &t, &new.to_le_bytes(), &e, &[k]])
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Duel {
     pub a: Vec<PubKey>,
     pub b: Vec<PubKey>,
@@ -153,9 +169,11 @@ pub struct Duel {
     pub at_ts: u64,
     /// Set when the duel is a public challenge of an agreed result: the challenger (group `b`).
     pub challenge: bool,
+    /// Blocks each side has used to answer (version 2)
+    pub spent: [u64; 2],
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum InferStatus {
     Drawing { at: u64, tries: u8 },
     Committing { drawn: Vec<PubKey>, commits: BTreeMap<PubKey, Hash>, at: u64, at_ts: u64, tries: u8 },
@@ -169,7 +187,7 @@ pub enum InferStatus {
     Expired,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct InferJob {
     pub client: PubKey,
     pub model: Hash,
@@ -191,8 +209,14 @@ pub struct InferJob {
     /// Stakes of the parties that lost: half goes to the winners, half is burned.
     pub pot: u64,
     pub excluded: BTreeSet<PubKey>,
-    /// Public challenges already accepted for this job (at most `MAX_CHALLENGES`).
-    pub challenges: u8,
+    /// Public challenges accepted for this job so far (statistics: nothing limits them, see `challengers`).
+    pub challenges: u32,
+    /// The challengers that wait for their duel, by the root they claim. EVERY challenge filed during the window is heard, one after the other: with a limit, executors that
+    /// published a wrong result could use it up themselves with challenges made to be lost, and lock the honest watchers out. A challenge that is lost does not open the
+    /// window again, so holding a result back costs its author one stake per duel; one that wins does, because the new result has been checked by nobody else.
+    pub challengers: Vec<(Hash, Vec<PubKey>)>,
+    /// The program is of version 2.
+    pub v2: bool,
     pub status: InferStatus,
 }
 
@@ -212,7 +236,33 @@ impl InferJob {
 
     /// A generation computes one program run per token before it can commit: its commit and reveal phases are longer (1 + gen/32 times).
     pub fn phase_scale(&self) -> u64 {
+        if self.v2 {
+            return self.move_scale(); // every row is computed once: what counts is the length of the sequence
+        }
         1 + self.gen as u64 / 32
+    }
+
+    /// A move of a dispute can need the run again: a long sequence (version 2) gets a longer time for it.
+    pub fn move_scale(&self) -> u64 {
+        if self.v2 { 1 + (self.n_tokens as u64 + self.gen as u64) / 4096 } else { 1 }
+    }
+
+    /// Who loses the duel by default now, if anybody: the sides whose answer is awaited and whose time is over. If the judgement itself is awaited, nobody gave the evidence: both.
+    fn defaulted(&self, duel: &Duel, timing: &Timing, height: u64, ts: u64) -> Option<Loser> {
+        let sc = self.move_scale();
+        let waiting = duel.dispute.waiting_for();
+        let late = |side: usize| {
+            let blocks = (CLOCK_BLOCKS * sc).saturating_sub(duel.spent[side]).max(CLOCK_FLOOR * sc);
+            over(height, ts, duel.at, duel.at_ts, blocks, timing.infer_move_secs() * sc)
+        };
+        let (a, b) = (waiting.contains(&Party::A), waiting.contains(&Party::B));
+        match (a && late(0), b && late(1)) {
+            (true, true) => Some(Loser::Both),
+            (true, false) => Some(Loser::A),
+            (false, true) => Some(Loser::B),
+            _ if !a && !b && late(1) => Some(Loser::B),
+            _ => None,
+        }
     }
 
     /// Is the public challenge window of an agreed result still open? It lasts as long as the base window times `phase_scale`: re-running a generation of
@@ -228,7 +278,7 @@ impl InferJob {
         match &self.status {
             InferStatus::Drawing { .. } => height > self.deadline,
             InferStatus::Committing { at, at_ts, .. } | InferStatus::Revealing { at, at_ts, .. } => over(height, ts, *at, *at_ts, PHASE_BLOCKS * self.phase_scale(), timing.infer_phase_secs() * self.phase_scale()),
-            InferStatus::Disputing { duel, .. } | InferStatus::Agreed { challenge: Some(duel), .. } => over(height, ts, duel.at, duel.at_ts, MOVE_BLOCKS, timing.infer_move_secs()),
+            InferStatus::Disputing { duel, .. } | InferStatus::Agreed { challenge: Some(duel), .. } => self.defaulted(duel, timing, height, ts).is_some(),
             _ => false,
         }
     }
@@ -317,15 +367,31 @@ impl State {
         }
     }
 
+    /// The least escrow of a job (`gen` 0: one pass), and the largest one for which `k` executors can be drawn now: each one must have as much at stake as the job pays, so a job that offers
+    /// more than their stakes waits for others until its deadline.
+    pub fn infer_quote(&self, model: &Hash, prompt: usize, gen: u32, k: u8) -> Result<(u64, u64), String> {
+        let mr = self.models.get(model).ok_or("unknown model")?;
+        let longest = max_seq(&mr.program);
+        if prompt == 0 || prompt.saturating_add(gen as usize) > longest || !(2..=MAX_K).contains(&k) {
+            return Err(format!("1 to {longest} tokens in all, 2 or 3 executions"));
+        }
+        let floor = if gen == 0 { floor_price(&mr.program, prompt, k)? } else { floor_price_gen(&mr.program, prompt, gen, k)? };
+        let mut bonds: Vec<u64> = self.holders.values().filter(|x| x.models.contains(model) && x.bond >= MIN_STAKE).map(|x| x.bond).collect();
+        bonds.sort_unstable_by(|a, b| b.cmp(a));
+        let most = bonds.get(k as usize - 1).map_or(0, |b| (*b as u128 * 10_000 / (10_000 - BURN_BPS) as u128) as u64);
+        Ok((floor, most))
+    }
+
     /// Creates a job (one pass when `gen` is 0, a generation otherwise).
     #[allow(clippy::too_many_arguments)]
     fn infer_submit(&mut self, from: &PubKey, nonce: u64, model: &Hash, tokens: &[u32], gen: u32, eos: Option<u32>, sampling: Option<Sampling>, k: u8, escrow: u64, deadline: u64, height: u64) -> Result<(), String> {
         let mr = self.models.get(model).ok_or("unknown model")?;
-        if tokens.is_empty() || tokens.len() > MAX_SEQ {
-            return bad("1 to 1024 tokens");
+        let longest = max_seq(&mr.program);
+        if tokens.is_empty() || tokens.len() > longest {
+            return Err(format!("1 to {longest} tokens"));
         }
-        if gen > 0 && tokens.len() + gen as usize > MAX_SEQ {
-            return bad("the prompt and the generated tokens must fit in 1024");
+        if gen > 0 && (gen as usize > longest || tokens.len() + gen as usize > longest) {
+            return Err(format!("the prompt and the generated tokens must fit in {longest}"));
         }
         if !(2..=MAX_K).contains(&k) {
             return bad("2 or 3 executions");
@@ -350,13 +416,14 @@ impl State {
         if self.infer.contains_key(&id) {
             return bad("duplicate job");
         }
+        let v2 = mr.program.version() == 2;
         self.debit(from, escrow)?;
         let burn = bps(escrow, BURN_BPS);
         self.burned += burn;
         let net = escrow - burn;
         self.infer.insert(
             id,
-            InferJob { client: *from, model: *model, tokens: tokens.to_vec(), n_tokens: tokens.len() as u32, sampling, seed: id, gen, eos, k, escrow_net: net, deadline, stake: net.max(MIN_STAKE), locked: BTreeMap::new(), pot: 0, excluded: BTreeSet::new(), challenges: 0, status: InferStatus::Drawing { at: height, tries: 0 } },
+            InferJob { client: *from, model: *model, tokens: tokens.to_vec(), n_tokens: tokens.len() as u32, sampling, seed: id, gen, eos, k, escrow_net: net, deadline, stake: net.max(MIN_STAKE), locked: BTreeMap::new(), pot: 0, excluded: BTreeSet::new(), challenges: 0, challengers: vec![], v2, status: InferStatus::Drawing { at: height, tries: 0 } },
         );
         Ok(())
     }
@@ -425,7 +492,7 @@ impl State {
         };
         let ctx = self.infer_ctx(j)?;
         let dispute = Dispute::new(ctx, a.0, b.0)?;
-        j.status = InferStatus::Disputing { survivor: None, queue, duel: Box::new(Duel { a: a.1, b: b.1, a_root: a.0, b_root: b.0, dispute, at: height, at_ts: ts, challenge: false }) };
+        j.status = InferStatus::Disputing { survivor: None, queue, duel: Box::new(Duel { a: a.1, b: b.1, a_root: a.0, b_root: b.0, dispute, at: height, at_ts: ts, challenge: false, spent: [0; 2] }) };
         Ok(())
     }
 
@@ -456,17 +523,22 @@ impl State {
             self.seize(j, &duel.b);
         }
         if duel.challenge {
-            // a = the agreed executors, b = the challenger
-            return Ok(match (lose_a, lose_b) {
-                (false, true) => {
-                    j.status = InferStatus::Agreed { root: duel.a_root, workers: duel.a.clone(), at: height, at_ts: ts, challenge: None };
+            // a = the agreed executors, b = the challengers of one root. Only a NEW result opens the window again.
+            let InferStatus::Agreed { at, at_ts, .. } = j.status else { return bad("no result is being challenged") };
+            let record = match (lose_a, lose_b) {
+                (false, _) => Some((duel.a_root, duel.a.clone(), at, at_ts)),
+                (true, false) => Some((duel.b_root, duel.b.clone(), height, ts)),
+                _ if !j.challengers.is_empty() => {
+                    let (root, w) = j.challengers.remove(0);
+                    Some((root, w, height, ts))
                 }
-                (true, false) => {
-                    // the challenger was right: it is the executor of record, and the window opens again
-                    j.status = InferStatus::Agreed { root: duel.b_root, workers: duel.b.clone(), at: height, at_ts: ts, challenge: None };
-                }
-                _ => self.infer_fail(j, InferStatus::Failed),
-            });
+                _ => None,
+            };
+            let Some((root, workers, at, at_ts)) = record else {
+                self.infer_fail(j, InferStatus::Failed);
+                return Ok(());
+            };
+            return self.infer_next_challenge(j, root, workers, at, at_ts, height, ts);
         }
         let winner = match (lose_a, lose_b) {
             (false, true) => Some((duel.a_root, duel.a.clone())),
@@ -475,6 +547,59 @@ impl State {
         };
         let _ = survivor;
         self.infer_next_duel(j, winner, queue, height, ts)
+    }
+
+    /// The result `root` of `workers` stands for now (its window started at `at`): the next challengers in the queue face it, if any.
+    #[allow(clippy::too_many_arguments)]
+    fn infer_next_challenge(&mut self, j: &mut InferJob, root: Hash, mut workers: Vec<PubKey>, at: u64, at_ts: u64, height: u64, ts: u64) -> Result<(), String> {
+        let mut challenge = None;
+        while challenge.is_none() && !j.challengers.is_empty() {
+            let (r, group) = j.challengers.remove(0);
+            if r == root {
+                workers.extend(group); // they claimed what is now the result
+                continue;
+            }
+            let dispute = Dispute::new(self.infer_ctx(j)?, root, r)?;
+            challenge = Some(Box::new(Duel { a: workers.clone(), b: group, a_root: root, b_root: r, dispute, at: height, at_ts: ts, challenge: true, spent: [0; 2] }));
+        }
+        if let Some(d) = challenge.as_mut() {
+            // a group further down the queue may claim the result too
+            while let Some(i) = j.challengers.iter().position(|c| c.0 == root) {
+                workers.extend(j.challengers.remove(i).1);
+            }
+            d.a = workers.clone();
+        }
+        j.status = InferStatus::Agreed { root, workers, at, at_ts, challenge };
+        Ok(())
+    }
+
+    /// The game of a duel ended against `loser`. When a losing side has members that did not make the statement it lost by (`Dispute::blame`), only the one who made it
+    /// pays and is put out: `None`, the game goes on without it. Otherwise the side(s) that really lost.
+    fn infer_verdict(&mut self, j: &mut InferJob, duel: &mut Duel, loser: Loser) -> Result<Option<Loser>, String> {
+        let (mut out, mut lost) = (vec![], [false; 2]);
+        for (side, party, group) in [(0, Party::A, &mut duel.a), (1, Party::B, &mut duel.b)] {
+            if loser == (if side == 0 { Loser::B } else { Loser::A }) {
+                continue;
+            }
+            match duel.dispute.blame(party) {
+                Some(w) if group.len() > 1 && group.contains(&w) => {
+                    group.retain(|x| *x != w);
+                    out.push(w);
+                }
+                _ => lost[side] = true,
+            }
+        }
+        self.seize(j, &out);
+        j.excluded.extend(out.iter().cloned());
+        match lost {
+            [true, true] => Ok(Some(Loser::Both)),
+            [true, false] => Ok(Some(Loser::A)),
+            [false, true] => Ok(Some(Loser::B)),
+            _ => {
+                duel.dispute.rewind(&out)?;
+                Ok(None)
+            }
+        }
     }
 
     /// Enough holders can be drawn for this job now (a `Draw` sent without them is refused).
@@ -615,30 +740,25 @@ impl State {
                             self.infer_restart(&mut j, reveals.keys().cloned().collect(), height);
                         }
                     }
-                    InferStatus::Disputing { survivor, queue, duel } => {
-                        if !over(height, ts, duel.at, duel.at_ts, MOVE_BLOCKS, self.timing.infer_move_secs()) {
-                            return Ok(());
+                    InferStatus::Disputing { survivor, queue, mut duel } => {
+                        let Some(loser) = j.defaulted(&duel, &self.timing, height, ts) else { return Ok(()) };
+                        match self.infer_verdict(&mut j, &mut duel, loser)? {
+                            Some(loser) => self.infer_duel_done(&mut j, loser, &duel, survivor, queue, height, ts)?,
+                            None => {
+                                (duel.at, duel.at_ts, duel.spent) = (height, ts, [0; 2]);
+                                j.status = InferStatus::Disputing { survivor, queue, duel };
+                            }
                         }
-                        // the parties whose move is awaited lose; if the judgement itself is awaited nobody gave the evidence: both lose
-                        let waiting = duel.dispute.waiting_for();
-                        let loser = match (waiting.contains(&Party::A), waiting.contains(&Party::B)) {
-                            (true, true) => Loser::Both,
-                            (true, false) => Loser::A,
-                            _ => Loser::B,
-                        };
-                        self.infer_duel_done(&mut j, loser, &duel, survivor, queue, height, ts)?;
                     }
-                    InferStatus::Agreed { challenge: Some(duel), .. } => {
-                        if !over(height, ts, duel.at, duel.at_ts, MOVE_BLOCKS, self.timing.infer_move_secs()) {
-                            return Ok(());
+                    InferStatus::Agreed { root, at, at_ts, challenge: Some(mut duel), .. } => {
+                        let Some(loser) = j.defaulted(&duel, &self.timing, height, ts) else { return Ok(()) };
+                        match self.infer_verdict(&mut j, &mut duel, loser)? {
+                            Some(loser) => self.infer_duel_done(&mut j, loser, &duel, None, vec![], height, ts)?,
+                            None => {
+                                (duel.at, duel.at_ts, duel.spent) = (height, ts, [0; 2]);
+                                j.status = InferStatus::Agreed { root, workers: duel.a.clone(), at, at_ts, challenge: Some(duel) };
+                            }
                         }
-                        let waiting = duel.dispute.waiting_for();
-                        let loser = match (waiting.contains(&Party::A), waiting.contains(&Party::B)) {
-                            (true, true) => Loser::Both,
-                            (true, false) => Loser::A,
-                            _ => Loser::B,
-                        };
-                        self.infer_duel_done(&mut j, loser, &duel, None, vec![], height, ts)?;
                     }
                     _ => return Ok(()), // over already
                 }
@@ -659,17 +779,28 @@ impl State {
                     return bad("not a party of this dispute");
                 };
                 // a move the game refuses (the other node of this side made it first, or it answers a round that is over) changes nothing
-                if duel.dispute.mv(party, mv.clone()).is_err() {
+                if duel.dispute.mv_by(party, from, mv.clone()).is_err() {
                     return Ok(());
                 }
+                duel.spent[if party == Party::A { 0 } else { 1 }] += height.saturating_sub(duel.at);
                 duel.at = height;
                 duel.at_ts = ts;
-                match duel.dispute.outcome() {
+                let verdict = match duel.dispute.outcome() {
+                    Some(loser) => {
+                        let v = self.infer_verdict(&mut j, &mut duel, loser)?;
+                        if v.is_none() {
+                            duel.spent = [0; 2]; // the game goes back without a member of a side: the others do not pay for the time it used
+                        }
+                        v
+                    }
+                    None => None,
+                };
+                match verdict {
                     Some(loser) => self.infer_duel_done(&mut j, loser, &duel, survivor, queue, height, ts)?,
                     None => {
                         j.status = if in_challenge {
-                            let InferStatus::Agreed { root, workers, at, at_ts, .. } = j.status.clone() else { unreachable!() };
-                            InferStatus::Agreed { root, workers, at, at_ts, challenge: Some(duel) }
+                            let InferStatus::Agreed { root, at, at_ts, .. } = j.status else { return bad("no result is being challenged") };
+                            InferStatus::Agreed { root, workers: duel.a.clone(), at, at_ts, challenge: Some(duel) }
                         } else {
                             InferStatus::Disputing { survivor, queue, duel }
                         }
@@ -679,28 +810,36 @@ impl State {
             }
             InferTx::Challenge { job, root } => {
                 let mut j = self.infer.get(job).ok_or("unknown job")?.clone();
-                // no result to challenge (yet or any more), a challenge already running, or too late: no effect
-                let InferStatus::Agreed { root: agreed, workers, at, at_ts, challenge: None } = j.status.clone() else { return Ok(()) };
+                // no result to challenge (yet or any more), or too late: no effect
+                let InferStatus::Agreed { root: agreed, workers, at, at_ts, challenge } = j.status.clone() else { return Ok(()) };
                 if !j.challenge_is_open(&self.timing, height, ts, at, at_ts) {
                     return Ok(());
                 }
                 if *root == agreed {
                     return bad("that is the agreed root");
                 }
-                if j.challenges >= MAX_CHALLENGES {
-                    return Ok(()); // the result has been challenged enough: no effect, like a challenge that comes too late
-                }
-                if workers.contains(from) || *from == j.client {
-                    return bad("an executor or the client cannot challenge");
+                if workers.contains(from) || *from == j.client || j.excluded.contains(from) || j.locked.contains_key(from) {
+                    return bad("an executor, the client or a party of the job cannot challenge");
                 }
                 let hd = self.holders.get_mut(from).filter(|x| x.models.contains(&j.model) && x.bond >= j.stake).ok_or("only a holder of the model with enough bond can challenge")?;
                 hd.bond -= j.stake;
                 j.locked.insert(*from, j.stake);
-                j.challenges += 1;
-                let ctx = self.infer_ctx(&j)?;
-                let dispute = Dispute::new(ctx, agreed, *root)?;
-                let duel = Duel { a: workers.clone(), b: vec![*from], a_root: agreed, b_root: *root, dispute, at: height, at_ts: ts, challenge: true };
-                j.status = InferStatus::Agreed { root: agreed, workers, at, at_ts, challenge: Some(Box::new(duel)) };
+                j.challenges = j.challenges.saturating_add(1);
+                match challenge {
+                    // the same claim as the one being heard: it joins that side
+                    Some(mut duel) if duel.b_root == *root => {
+                        duel.b.push(*from);
+                        j.status = InferStatus::Agreed { root: agreed, workers, at, at_ts, challenge: Some(duel) };
+                    }
+                    Some(_) => match j.challengers.iter_mut().find(|c| c.0 == *root) {
+                        Some(c) => c.1.push(*from),
+                        None => j.challengers.push((*root, vec![*from])),
+                    },
+                    None => {
+                        j.challengers.push((*root, vec![*from]));
+                        self.infer_next_challenge(&mut j, agreed, workers, at, at_ts, height, ts)?;
+                    }
+                }
                 self.infer.insert(*job, j);
             }
             InferTx::Settle { job } | InferTx::SettleGen { job, .. } => {

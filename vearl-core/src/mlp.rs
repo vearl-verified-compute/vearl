@@ -44,13 +44,13 @@ pub fn mlp_id(client: &PubKey, nonce: u64, x0_root: &Hash, w_roots: &[Hash]) -> 
     h("vearl/mlp/v1", &parts)
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LayerPost {
     pub z_root: Hash,
     pub x_root: Hash,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MlpStatus {
     Open,
     Working { worker: PubKey, bond: u64 },
@@ -60,7 +60,7 @@ pub enum MlpStatus {
     Expired,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MlpJob {
     pub client: PubKey,
     pub x0_root: Hash,

@@ -8,10 +8,11 @@ use crate::crypto::Hash;
 use crate::infer::{Accel, Model, Op, Res, RunAll, WMat};
 use crate::int16;
 use crate::relock::Relock;
+use crate::stream::{BatchEngine, Commit, StreamOut};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 
 extern "C" {
     fn vearl_i16_new(dev: i32) -> *mut c_void;
@@ -35,6 +36,17 @@ extern "C" {
     fn vearl_i16_r_mul(p: *mut c_void, a: usize, b: usize, out: usize, n: usize, m: i32, s: i32) -> i32;
     fn vearl_i16_r_add(p: *mut c_void, a: usize, b: usize, out: usize, n: usize, ma: i32, mb: i32, s: i32) -> i32;
     fn vearl_i16_r_bias(p: *mut c_void, x: usize, out: usize, n: usize, cols: i32, table: i32) -> i32;
+    fn vearl_i16_s_drop(p: *mut c_void);
+    fn vearl_i16_s_open(p: *mut c_void, nops: i32, nattn: i32, dk: *const i32, cap: i32) -> *mut c_void;
+    fn vearl_i16_s_free(p: *mut c_void, seq: *mut c_void);
+    #[allow(clippy::too_many_arguments)]
+    fn vearl_i16_s_begin(p: *mut c_void, total: usize, tokens: *const i32, pos: *const i32, rows: i32, n: i32, seqs: *const *mut c_void, b: *const i32, from: *const i32, heads: *const i32, kv: *const i32, hd: *const i32) -> i32;
+    fn vearl_i16_s_rope(p: *mut c_void, x: usize, out: usize, rows: i32, cols: i32, hd: i32, cs: i32, sn: i32) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn vearl_i16_s_attn(p: *mut c_void, a: i32, n: i32, rows: i32, q: usize, k: usize, v: usize, out: usize, heads: i32, kv: i32, hd: i32, ms: *const i32, causal: i32) -> i32;
+    fn vearl_i16_s_commit(p: *mut c_void, n: i32, seqs: *const *mut c_void, offs: *const usize, lens: *const usize) -> i32;
+    fn vearl_i16_s_state(p: *mut c_void, seq: *mut c_void, res: *mut i16, f: *mut u8, have: *mut usize) -> i32;
+    fn vearl_i16_s_fork(p: *mut c_void, dst: *mut c_void, src: *mut c_void, rows: i32, res: *const i16, f: *const u8, have: *const usize) -> i32;
     fn vearl_i16_r_transpose(p: *mut c_void, x: usize, out: usize, xr: i32, xc: i32) -> i32;
     fn vearl_i16_r_copy(p: *mut c_void, x: usize, out: usize, n: usize) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -90,7 +102,10 @@ unsafe impl Send for Ctx {}
 
 impl Drop for Ctx {
     fn drop(&mut self) {
-        unsafe { vearl_i16_free(self.0) }
+        unsafe {
+            vearl_i16_s_drop(self.0);
+            vearl_i16_free(self.0)
+        }
     }
 }
 
@@ -111,6 +126,20 @@ pub struct GpuModel {
     /// The run that stays on the card between two steps of a generation (`vearl_i16_r_retire`): which tokens it was for and where its tensors lie in its arena.
     /// Always taken with `ctx` held (in that order).
     saved: Mutex<Option<Saved>>,
+    /// The engine of version 2: its sequences (taken before `ctx`), and the tokens that wait for the card (taken last, never kept while waiting for another lock).
+    shared: Mutex<Shared>,
+    queue: Mutex<Queue>,
+    turn: Condvar,
+}
+
+impl Drop for GpuModel {
+    fn drop(&mut self) {
+        let mut sh = self.shared.relock();
+        let ctx = self.ctx.relock();
+        for s in std::mem::take(&mut sh.parked).into_iter().chain(std::mem::take(&mut sh.seqs).into_values()) {
+            unsafe { vearl_i16_s_free(ctx.0, s.ptr) };
+        }
+    }
 }
 
 struct Saved {
@@ -175,7 +204,7 @@ impl GpuModel {
                 }
             }
         }
-        Ok(GpuModel { ctx: Mutex::new(ctx), handles, resident, device, complained: AtomicBool::new(false), saved: Mutex::new(None) })
+        Ok(GpuModel { ctx: Mutex::new(ctx), handles, resident, device, complained: AtomicBool::new(false), saved: Mutex::new(None), shared: Default::default(), queue: Default::default(), turn: Condvar::new() })
     }
 
 
@@ -232,7 +261,9 @@ impl GpuModel {
                 Op::Mul { m, s, .. } if mp(*m, *s) => {}
                 Op::Add { ma, mb, s, .. } if mp(*ma, *s) && mp(*mb, 1) => {}
                 Op::Softmax { m, s, .. } | Op::Scores { m, s, .. } | Op::Context { m, s, .. } if mp(*m, *s) => {}
-                Op::Transpose { .. } | Op::LastRow { .. } => {}
+                Op::Transpose { .. } | Op::LastRow { .. } | Op::Tail { .. } => {}
+                // the kernels read four values at a time
+                Op::Attention { hd, score, soft, ctx, .. } if hd % 4 == 0 && mp(score.0, score.1) && mp(soft.0, soft.1) && mp(ctx.0, ctx.1) => {}
                 _ => return None,
             }
         }
@@ -595,6 +626,25 @@ impl Accel for GpuModel {
         self.run_program(model, shapes, tokens, first_row, prev, None, false)
     }
 
+    fn open_batch<'m>(&'m self, model: &'m Model) -> Option<Box<dyn BatchEngine + 'm>> {
+        if self.resident.is_none() || model.program.version() != 2 || std::env::var("VEARL_RESIDENT").is_ok_and(|v| v.trim() == "off") {
+            return None;
+        }
+        let p = &model.program;
+        let cols = p.shapes_for(1).ok()?.iter().map(|s| s.1).collect();
+        let mut attn = HashMap::new();
+        let (mut heads, mut kv, mut hd) = (vec![], vec![], vec![]);
+        for (k, op) in p.ops.iter().enumerate() {
+            if let Op::Attention { heads: h, kv_heads, hd: d, .. } = op {
+                attn.insert(k, heads.len());
+                heads.push(*h as i32);
+                kv.push(*kv_heads as i32);
+                hd.push(*d as i32);
+            }
+        }
+        Some(Box::new(GpuBatch { g: self, model, plan: Plan { cols, in_tail: p.in_tail(), whole: !p.is_append_only(), attn, heads, kv, hd }, mine: HashMap::new() }))
+    }
+
     fn release(&self) {
         let ctx = self.ctx.relock();
         if self.saved.relock().take().is_some() {
@@ -614,6 +664,476 @@ impl Accel for GpuModel {
 
     fn compute(&self, model: &Model, shapes: &[(usize, usize)], k: usize, tensors: &[Vec<i16>], first_row: usize) -> Option<Res<Vec<i16>>> {
         self.run(model, shapes, k, tensors, first_row)
+    }
+}
+
+/// The trees of a sequence after its first `rows` rows (`vearl_i16_s_state`).
+struct Snapshot {
+    rows: usize,
+    res: Vec<i16>,
+    f: Vec<u8>,
+    have: Vec<usize>,
+}
+
+/// One sequence on the card.
+struct Seq {
+    ptr: *mut c_void,
+    tail_from: usize,
+    max_len: usize,
+    n: usize,
+    keep: Vec<bool>,
+    kept: Vec<Vec<i16>>,
+    /// Who may reuse the beginning of this sequence (`BatchEngine::share`), the tokens read so far and the places where another sequence can start from it.
+    scope: Option<Hash>,
+    tokens: Vec<u32>,
+    snaps: Vec<Arc<Snapshot>>,
+}
+
+/// What an attention-based program needs to be computed block by block.
+struct Plan {
+    cols: Vec<usize>,
+    in_tail: Vec<bool>,
+    whole: bool,
+    /// operation -> its number among the attentions
+    attn: HashMap<usize, usize>,
+    heads: Vec<i32>,
+    kv: Vec<i32>,
+    hd: Vec<i32>,
+}
+
+/// The sequences of version 2 on this card, of every worker that shares the model.
+#[derive(Default)]
+struct Shared {
+    seqs: HashMap<usize, Seq>,
+    /// finished sequences whose beginning may serve again, the oldest first (given back to the card as soon as it lacks memory)
+    parked: Vec<Seq>,
+    next: usize,
+    /// rows of a block that the free memory allows (computed again when a sequence is opened or closed)
+    max_rows: usize,
+}
+
+// SAFETY: the pointers are blocks of device memory of the context, used only with its mutex held.
+unsafe impl Send for Shared {}
+
+/// Tokens waiting for the card. The workers form the blocks themselves: the first one to find the card free computes a block with what is waiting, everybody's rows
+/// together, and so on until its own tokens are done.
+#[derive(Default)]
+struct Queue {
+    jobs: Vec<Waiting>,
+    busy: bool,
+    ticket: u64,
+    /// sequences of the last block: they are about to come back with their next token
+    expected: Vec<usize>,
+}
+
+/// How long the card waits for the sequences of the last block: without it the first worker to come back would leave alone and the others one block later.
+const GATHER: std::time::Duration = std::time::Duration::from_millis(2);
+
+struct Waiting {
+    ticket: u64,
+    id: usize,
+    tokens: Vec<u32>,
+    done: usize,
+    out: Vec<i16>,
+    failed: Option<String>,
+}
+
+/// Most rows of one block: larger ones do not go faster per row.
+const MAX_BLOCK: usize = 256;
+/// Rows (at least) between two places where a sequence can be reused, and finished sequences kept for that.
+const SNAP_EVERY: usize = 128;
+const PARKED: usize = 16;
+const LEVELS: usize = 22; // SLV of the kernel
+static REUSED_ROWS: AtomicU64 = AtomicU64::new(0);
+static BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+/// (rows taken from a finished sequence instead of being computed, blocks computed) by the engine of version 2 since the start of the program
+pub fn stream_stats() -> (u64, u64) {
+    (REUSED_ROWS.load(Ordering::Relaxed), BLOCKS.load(Ordering::Relaxed))
+}
+
+impl Shared {
+    fn room(&mut self, p: *mut c_void, plan: &Plan) {
+        let row: usize = plan.cols.iter().sum::<usize>() * 2;
+        let limit = POOL_LIMIT.load(Ordering::Relaxed);
+        loop {
+            // the scores of a block (256 MB), the trees and a margin stay out of it
+            let avail = unsafe { vearl_i16_r_avail_bytes(p) }.saturating_sub(700 << 20) as u64;
+            let avail = if limit > 0 { avail.min(limit) } else { avail } as usize;
+            self.max_rows = avail / row.max(1);
+            if self.max_rows >= MAX_BLOCK || self.parked.is_empty() {
+                return;
+            }
+            unsafe { vearl_i16_s_free(p, self.parked.remove(0).ptr) };
+        }
+    }
+
+    /// A finished sequence: its memory goes back to the card, or it waits for a sequence that begins like it.
+    fn retire(&mut self, p: *mut c_void, mut s: Seq, plan: &Plan) {
+        if s.scope.is_some() && !s.snaps.is_empty() {
+            let rows = s.snaps[s.snaps.len() - 1].rows;
+            s.tokens.truncate(rows);
+            s.kept = vec![];
+            // an older one that says less is useless now
+            while let Some(i) = self.parked.iter().position(|o| o.scope == s.scope && s.tokens.starts_with(&o.tokens)) {
+                unsafe { vearl_i16_s_free(p, self.parked.remove(i).ptr) };
+            }
+            self.parked.push(s);
+            if self.parked.len() > PARKED {
+                unsafe { vearl_i16_s_free(p, self.parked.remove(0).ptr) };
+            }
+        } else {
+            unsafe { vearl_i16_s_free(p, s.ptr) };
+        }
+        if self.seqs.is_empty() {
+            unsafe { vearl_i16_r_end(p) }; // a big arena goes back to the card
+        }
+        self.room(p, plan);
+    }
+
+    /// The first tokens of the sequence `id`: starts it from the finished sequence of the same scope that shares the most with it. Returns the rows it has now.
+    fn reuse(&mut self, p: *mut c_void, id: usize, tokens: &[u32]) -> Res<usize> {
+        let Some(s) = self.seqs.get(&id) else { return Err("no such sequence".into()) };
+        let last = s.keep.len() - 1;
+        if s.n > 0 || s.scope.is_none() || s.keep[..last].iter().any(|k| *k) {
+            return Ok(0);
+        }
+        let most = s.tail_from.min(tokens.len() - 1);
+        let found = self.parked.iter().enumerate().filter(|(_, o)| o.scope == s.scope).filter_map(|(i, o)| {
+            let same = o.tokens.iter().zip(&tokens[..most]).take_while(|(a, b)| a == b).count();
+            o.snaps.iter().rposition(|x| x.rows <= same).map(|k| (o.snaps[k].rows, i, k))
+        });
+        let Some((rows, i, k)) = found.max() else { return Ok(0) };
+        let src = self.parked.remove(i); // (used last: at the end of the line)
+        let x = &src.snaps[k];
+        let snaps = src.snaps[..=k].to_vec();
+        let rc = unsafe { vearl_i16_s_fork(p, s.ptr, src.ptr, rows as i32, x.res.as_ptr(), x.f.as_ptr(), x.have.as_ptr()) };
+        self.parked.push(src);
+        if rc != 0 {
+            return Err("the card failed on the copy of a sequence".into());
+        }
+        let s = self.seqs.get_mut(&id).ok_or("no such sequence")?;
+        s.n = rows;
+        s.tokens = tokens[..rows].to_vec();
+        s.snaps = snaps;
+        REUSED_ROWS.fetch_add(rows as u64, Ordering::Relaxed);
+        Ok(rows)
+    }
+}
+
+/// The sequences that one worker opened on the card (`BatchEngine`); the card computes the tokens of all the workers together.
+struct GpuBatch<'m> {
+    g: &'m GpuModel,
+    model: &'m Model,
+    plan: Plan,
+    /// sequence -> (its rows, the most it can have): known here so that a worker can leave its tokens while the card computes a block for the others
+    mine: HashMap<usize, (usize, usize)>,
+}
+
+fn state(p: *mut c_void, s: &Seq, nops: usize) -> Res<Snapshot> {
+    let mut x = Snapshot { rows: s.n, res: vec![0i16; nops * 1024], f: vec![0u8; nops * LEVELS * 32], have: vec![0usize; nops] };
+    match unsafe { vearl_i16_s_state(p, s.ptr, x.res.as_mut_ptr(), x.f.as_mut_ptr(), x.have.as_mut_ptr()) } {
+        0 => Ok(x),
+        _ => Err("the card failed on the commitment".into()),
+    }
+}
+
+impl GpuBatch<'_> {
+    /// One block: the rows of `items` (sequence, tokens) together; returns the rows of the last operation for each.
+    fn block(&self, sh: &mut Shared, items: &[(usize, Vec<u32>)]) -> Res<Vec<Vec<i16>>> {
+        let (ops, plan) = (&self.model.program.ops, &self.plan);
+        let (nops, n) = (ops.len(), items.len());
+        let (mut toks, mut pos, mut ptrs, mut b, mut from, mut row0, mut trow0, mut trows) = (vec![], vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+        let mut tail = 0usize;
+        for (id, t) in items {
+            let s = sh.seqs.get(id).ok_or("no such sequence")?;
+            row0.push(toks.len());
+            trow0.push(tail);
+            trows.push((s.n + t.len()).saturating_sub(s.tail_from.max(s.n)));
+            tail += trows[trows.len() - 1];
+            toks.extend(t.iter().map(|x| *x as i32));
+            pos.extend((s.n..s.n + t.len()).map(|x| x as i32));
+            ptrs.push(s.ptr);
+            b.push(t.len() as i32);
+            from.push(s.n as i32);
+        }
+        let rows = toks.len();
+        let shapes: Vec<(usize, usize)> = (0..nops).map(|k| (if plan.in_tail[k] { tail } else { rows }, plan.cols[k])).collect();
+        let (mut off, mut total) = (Vec::with_capacity(nops), 0usize);
+        for (r, c) in &shapes {
+            off.push(total);
+            total += (r * c).next_multiple_of(64); // the kernels read aligned words
+        }
+        let ctx = self.g.ctx.relock();
+        let p = ctx.0;
+        let ok = |rc: i32, what: &str| if rc == 0 { Ok(()) } else { Err(format!("the card failed on {what}")) };
+        unsafe {
+            ok(vearl_i16_s_begin(p, total, toks.as_ptr(), pos.as_ptr(), rows as i32, n as i32, ptrs.as_ptr(), b.as_ptr(), from.as_ptr(), plan.heads.as_ptr(), plan.kv.as_ptr(), plan.hd.as_ptr()), "the memory of a block")?;
+            let res = self.g.resident.as_ref().ok_or("not a resident program")?;
+            let at = |i: &u32| off[*i as usize];
+            for k in 0..nops {
+                if shapes[k].0 == 0 {
+                    continue;
+                }
+                let rc = match &ops[k] {
+                    Op::Rope { x, head, cos, sin } => vearl_i16_s_rope(p, at(x), off[k], rows as i32, shapes[k].1 as i32, *head as i32, res.tables[&(*cos as usize)], res.tables[&(*sin as usize)]),
+                    Op::Tail { x } => (0..n).filter(|i| trows[*i] > 0).map(|i| vearl_i16_r_copy(p, at(x) + (row0[i] + b[i] as usize - trows[i]) * shapes[k].1, off[k] + trow0[i] * shapes[k].1, trows[i] * shapes[k].1)).find(|rc| *rc != 0).unwrap_or(0),
+                    Op::Attention { q, k: kx, v, heads, kv_heads, hd, score, soft, ctx, causal } => {
+                        let ms = [score.0 as i32, score.1 as i32, soft.0 as i32, soft.1 as i32, ctx.0 as i32, ctx.1 as i32];
+                        vearl_i16_s_attn(p, plan.attn[&k] as i32, n as i32, rows as i32, at(q), at(kx), at(v), off[k], *heads as i32, *kv_heads as i32, *hd as i32, ms.as_ptr(), *causal as i32)
+                    }
+                    _ => self.g.launch(p, self.model, &shapes, &off, k),
+                };
+                ok(rc, "an operation")?;
+            }
+            let (last, mut out) = (nops - 1, vec![]);
+            let mut all = vec![0i16; shapes[last].0 * shapes[last].1];
+            if !all.is_empty() {
+                ok(vearl_i16_r_fetch_range(p, off[last], all.len(), all.as_mut_ptr()), "the output")?;
+            }
+            let (mut offs, mut lens) = (vec![0usize; n * nops], vec![0usize; n * nops]);
+            for i in 0..n {
+                for k in 0..nops {
+                    let (r0, r) = if plan.in_tail[k] { (trow0[i], trows[i]) } else { (row0[i], b[i] as usize) };
+                    (offs[i * nops + k], lens[i * nops + k]) = (off[k] + r0 * plan.cols[k], r * plan.cols[k]);
+                }
+                let s = off[last];
+                out.push(all[offs[i * nops + last] - s..offs[i * nops + last] - s + lens[i * nops + last]].to_vec());
+            }
+            ok(vearl_i16_s_commit(p, n as i32, ptrs.as_ptr(), offs.as_ptr(), lens.as_ptr()), "the commitment")?;
+            for (i, (id, t)) in items.iter().enumerate() {
+                let s = sh.seqs.get_mut(id).ok_or("no such sequence")?;
+                for k in (0..nops).filter(|k| s.keep[*k]) {
+                    let len = lens[i * nops + k];
+                    if k == last {
+                        s.kept[k].extend_from_slice(&out[i]);
+                    } else if len > 0 {
+                        let a = s.kept[k].len();
+                        s.kept[k].resize(a + len, 0);
+                        ok(vearl_i16_r_fetch_range(p, offs[i * nops + k], len, s.kept[k][a..].as_mut_ptr()), "a tensor")?;
+                    }
+                }
+                s.n += t.len();
+                if s.scope.is_some() {
+                    s.tokens.extend_from_slice(t);
+                    if s.n <= s.tail_from && s.n >= s.snaps.last().map_or(0, |x| x.rows) + SNAP_EVERY.max(s.n / 8) {
+                        let x = state(p, s, nops)?;
+                        s.snaps.push(Arc::new(x));
+                    }
+                }
+            }
+            OPS_DONE.fetch_add(nops as u64, Ordering::Relaxed);
+            BLOCKS.fetch_add(1, Ordering::Relaxed);
+            Ok(out)
+        }
+    }
+
+    /// A block with the tokens that are waiting, the shortest requests first (a long prompt does not hold back the sequences that need one row); false = nothing waits.
+    fn work(&self, sh: &mut Shared) -> bool {
+        let most = if self.plan.whole { usize::MAX } else { sh.max_rows.clamp(1, MAX_BLOCK) };
+        let (mut items, mut who, mut left) = (vec![], vec![], most);
+        {
+            let mut q = self.g.queue.relock();
+            let mut order: Vec<usize> = (0..q.jobs.len()).filter(|i| q.jobs[*i].failed.is_none() && q.jobs[*i].done < q.jobs[*i].tokens.len()).collect();
+            order.sort_by_key(|i| (q.jobs[*i].tokens.len() - q.jobs[*i].done > 1, q.jobs[*i].ticket));
+            for i in order {
+                let w = &mut q.jobs[i];
+                let n = (w.tokens.len() - w.done).min(left);
+                if n > 0 {
+                    items.push((w.id, w.tokens[w.done..w.done + n].to_vec()));
+                    who.push((w.ticket, w.done + n));
+                    left -= n;
+                }
+                if left == 0 || self.plan.whole {
+                    break;
+                }
+            }
+        }
+        if items.is_empty() {
+            return false;
+        }
+        self.g.queue.relock().expected = items.iter().map(|x| x.0).collect();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.block(sh, &items))).unwrap_or_else(|_| Err("the engine stopped on an internal error".into()));
+        let mut q = self.g.queue.relock();
+        match r {
+            Ok(rows) => {
+                for ((ticket, done), r) in who.into_iter().zip(rows) {
+                    if let Some(w) = q.jobs.iter_mut().find(|w| w.ticket == ticket) {
+                        w.done = done;
+                        w.out.extend(r);
+                    }
+                }
+            }
+            // the trees of these sequences may be half written: none of them goes on here
+            Err(e) => {
+                for (ticket, _) in who {
+                    if let Some(w) = q.jobs.iter_mut().find(|w| w.ticket == ticket) {
+                        w.failed = Some(e.clone());
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+impl BatchEngine for GpuBatch<'_> {
+    fn open(&mut self, tail_from: usize, max_len: usize, keep: &[bool]) -> Res<usize> {
+        let p = &self.model.program;
+        if tail_from >= max_len || keep.len() != p.ops.len() {
+            return Err("at least one row in the tail".into());
+        }
+        p.shapes_tail(max_len, max_len - tail_from)?;
+        let dk: Vec<i32> = self.plan.kv.iter().zip(&self.plan.hd).map(|(a, b)| a * b).collect();
+        let g = self.g;
+        let mut sh = g.shared.relock();
+        let ctx = g.ctx.relock();
+        if g.saved.relock().take().is_some() {
+            unsafe { vearl_i16_r_drop_prev(ctx.0) }; // the run that a generation of version 1 left
+        }
+        let ptr = loop {
+            let ptr = unsafe { vearl_i16_s_open(ctx.0, p.ops.len() as i32, dk.len() as i32, dk.as_ptr(), max_len as i32) };
+            if !ptr.is_null() {
+                break ptr;
+            }
+            if sh.parked.is_empty() {
+                return Err("not enough memory on the card for its keys and values".into());
+            }
+            unsafe { vearl_i16_s_free(ctx.0, sh.parked.remove(0).ptr) };
+        };
+        sh.room(ctx.0, &self.plan);
+        if sh.max_rows < if self.plan.whole { max_len } else { 1 } {
+            unsafe { vearl_i16_s_free(ctx.0, ptr) };
+            sh.room(ctx.0, &self.plan);
+            return Err("not enough memory on the card for a block".into());
+        }
+        sh.next += 1;
+        let id = sh.next;
+        sh.seqs.insert(id, Seq { ptr, tail_from, max_len, n: 0, keep: keep.to_vec(), kept: vec![vec![]; keep.len()], scope: None, tokens: vec![], snaps: vec![] });
+        self.mine.insert(id, (0, max_len));
+        Ok(id)
+    }
+
+    fn share(&mut self, id: usize, scope: Hash) {
+        if self.mine.contains_key(&id) && !self.plan.whole {
+            if let Some(s) = self.g.shared.relock().seqs.get_mut(&id).filter(|s| s.n == 0) {
+                s.scope = Some(scope);
+            }
+        }
+    }
+
+    fn step(&mut self, feeds: &[(usize, &[u32])]) -> Res<Vec<Vec<i16>>> {
+        let (vocab, g) = (self.model.program.vocab(), self.g);
+        let mut skip = vec![0usize; feeds.len()];
+        for (i, (id, t)) in feeds.iter().enumerate() {
+            let (n, max_len) = *self.mine.get(id).ok_or("no such sequence")?;
+            if t.is_empty() || n + t.len() > max_len || (self.plan.whole && t.len() != max_len) || feeds[..i].iter().any(|f| f.0 == *id) {
+                return Err("more tokens than the sequence was opened for".into());
+            }
+            if t.iter().any(|x| *x as usize >= vocab) {
+                return Err("a token is not in the vocabulary".into());
+            }
+        }
+        for (i, (id, t)) in feeds.iter().enumerate() {
+            // (`shared` is held by whoever computes a block: only the first tokens of a sequence wait for it)
+            if self.mine[id].0 == 0 && t.len() > SNAP_EVERY {
+                let mut sh = g.shared.relock();
+                let ctx = g.ctx.relock();
+                skip[i] = sh.reuse(ctx.0, *id, t)?;
+            }
+        }
+        for (id, t) in feeds {
+            if let Some(m) = self.mine.get_mut(id) {
+                m.0 += t.len();
+            }
+        }
+        let tickets: Vec<u64> = {
+            let mut q = g.queue.relock();
+            feeds
+                .iter()
+                .zip(&skip)
+                .map(|((id, t), s)| {
+                    q.ticket += 1;
+                    let ticket = q.ticket;
+                    q.jobs.push(Waiting { ticket, id: *id, tokens: t[*s..].to_vec(), done: 0, out: vec![], failed: None });
+                    ticket
+                })
+                .collect()
+        };
+        g.turn.notify_all();
+        loop {
+            {
+                let mut q = g.queue.relock();
+                loop {
+                    let over = |w: &Waiting| w.failed.is_some() || w.done == w.tokens.len();
+                    if q.jobs.iter().filter(|w| tickets.contains(&w.ticket)).all(over) {
+                        let mut out = vec![];
+                        let mut failed = None;
+                        for t in &tickets {
+                            let i = q.jobs.iter().position(|w| w.ticket == *t).ok_or("a request was lost")?;
+                            let w = q.jobs.remove(i);
+                            failed = failed.or(w.failed);
+                            out.push(w.out);
+                        }
+                        return failed.map_or(Ok(out), Err);
+                    }
+                    if !q.busy {
+                        q.busy = true;
+                        let end = std::time::Instant::now() + GATHER;
+                        while !q.expected.iter().all(|id| q.jobs.iter().any(|w| w.id == *id)) {
+                            let Some(left) = end.checked_duration_since(std::time::Instant::now()) else { break };
+                            q = g.turn.wait_timeout(q, left).unwrap_or_else(|e| e.into_inner()).0;
+                        }
+                        break;
+                    }
+                    q = g.turn.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            self.work(&mut g.shared.relock());
+            g.queue.relock().busy = false;
+            g.turn.notify_all();
+        }
+    }
+
+    fn finish(&mut self, id: usize) -> Res<StreamOut> {
+        let nops = self.plan.cols.len();
+        let (x, kept) = {
+            let mut sh = self.g.shared.relock();
+            let s = sh.seqs.get_mut(&id).filter(|_| self.mine.contains_key(&id)).ok_or("no such sequence")?;
+            if s.n <= s.tail_from {
+                return Err("the sequence stopped before its tail".into());
+            }
+            (state(self.g.ctx.relock().0, s, nops)?, std::mem::take(&mut s.kept))
+        };
+        self.close(id);
+        let roots = (0..nops)
+            .map(|k| {
+                let (n, r) = (x.have[k], &x.res[k * 1024..]);
+                Commit::from_state(r[..n % 1024].to_vec(), n / 1024, |l| x.f[(k * LEVELS + l) * 32..(k * LEVELS + l + 1) * 32].try_into().expect("32 bytes")).root()
+            })
+            .collect();
+        Ok(StreamOut { roots, kept })
+    }
+
+    fn close(&mut self, id: usize) {
+        if self.mine.remove(&id).is_none() {
+            return;
+        }
+        self.g.queue.relock().expected.retain(|x| *x != id);
+        self.g.turn.notify_all();
+        let mut sh = self.g.shared.relock();
+        if let Some(s) = sh.seqs.remove(&id) {
+            let ctx = self.g.ctx.relock();
+            sh.retire(ctx.0, s, &self.plan);
+        }
+    }
+}
+
+impl Drop for GpuBatch<'_> {
+    fn drop(&mut self) {
+        for id in self.mine.keys().copied().collect::<Vec<_>>() {
+            self.close(id);
+        }
     }
 }
 
@@ -806,7 +1326,8 @@ fn fill_prefixes(dst: &[SendPtr], prev: Option<&[Vec<i16>]>, first_row: &[usize]
 fn op_inputs(op: &Op) -> Vec<usize> {
     match op {
         Op::EmbedT { .. } | Op::Embed { .. } | Op::Input { .. } => vec![],
-        Op::Linear { x, .. } | Op::Rms { x, .. } | Op::Rope { x, .. } | Op::Softmax { x, .. } | Op::Lut { x, .. } | Op::Bias { x, .. } | Op::Transpose { x } | Op::LastRow { x } => vec![*x as usize],
+        Op::Linear { x, .. } | Op::Rms { x, .. } | Op::Rope { x, .. } | Op::Softmax { x, .. } | Op::Lut { x, .. } | Op::Bias { x, .. } | Op::Transpose { x } | Op::LastRow { x } | Op::Tail { x } => vec![*x as usize],
+        Op::Attention { q, k, v, .. } => vec![*q as usize, *k as usize, *v as usize],
         Op::Mul { a, b, .. } | Op::Add { a, b, .. } | Op::MatMulT { a, b, .. } => vec![*a as usize, *b as usize],
         Op::Scores { q, k, .. } => vec![*q as usize, *k as usize],
         Op::Context { p, vt, .. } => vec![*p as usize, *vt as usize],

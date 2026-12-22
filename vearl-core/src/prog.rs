@@ -636,13 +636,13 @@ pub fn run_program(x0: &[i8], weights: &[Vec<i8>], ops: &[Op], n: usize) -> (Vec
 
 // ---------------- state ----------------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OpPost {
     pub z_root: Hash,
     pub x_root: Hash,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ProgStatus {
     Open,
     Working { worker: PubKey, bond: u64 },
@@ -652,7 +652,7 @@ pub enum ProgStatus {
     Expired,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProgJob {
     pub client: PubKey,
     pub x0_root: Hash,
@@ -668,7 +668,7 @@ pub struct ProgJob {
     pub fetch_held: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PFetch {
     pub tensor: u8,
     pub col: u32,
