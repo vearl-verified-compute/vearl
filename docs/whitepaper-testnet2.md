@@ -37,7 +37,7 @@ Vearl is a proof-of-work blockchain whose work can be a paying client's computat
 
 This only works because every model runs in **exact integer arithmetic**: two honest machines, CPU or GPU, produce the same bits, so a difference is always a lie or a fault, never rounding.
 
-**4 open models, 4 to 6 billion parameters · 17 rounds to find one wrong cell · 13 KB of evidence for a whole dispute · 0 bits of difference between GPU and CPU**
+**4 open models, 4 to 6 billion parameters · fewer than 50 moves to find one wrong value · up to 22 KB of evidence for a whole dispute · 0 bits of difference between two GPUs and a CPU**
 
 > **Status.** Vearl is a testnet. The code has not been reviewed by a third party, and several security arguments in this paper are empirical or simulated, not proven. Testnet tokens have no value, are not for sale and are not an investment. Nothing here is financial advice.
 
@@ -222,7 +222,7 @@ Exactness is not accuracy. An integer copy is close to its original, never ident
 
 ### Objects
 
-**Model.** `model_id = H("vearl/model/v1", arch_hash, weights_root)`. The architecture is the list of operations (757 to 2,081 entries), stored on chain. The weights are a Merkle root over the int8 rows and their multipliers: about 4 GB that are **not** on chain, distributed as content-addressed packs, which anyone can check against the root. In Testnet 2 the four models are fixed in the genesis; open registration comes after, because the chain cannot tell a bad model from a good one.
+**Model.** `model_id = H("vearl/model/v1", arch_hash, weights_root)`. The architecture is the list of operations (649 to 1,841 entries), stored on chain. The weights are a Merkle root over the int8 rows and their multipliers: about 4 GB that are **not** on chain, distributed as content-addressed packs, which anyone can check against the root. In Testnet 2 the four models are fixed in the genesis; open registration comes after, because the chain cannot tell a bad model from a good one.
 
 **Holders.** A worker declares the models it holds with a bond. It runs conformance vectors first and refuses to declare a model it does not reproduce. Not answering a drawn job costs part of the bond.
 
@@ -242,16 +242,18 @@ Exactness is not accuracy. An integer copy is close to its original, never ident
 
 If two revealed roots differ, the two workers play against the chain, which stores only hashes and recomputes one operation at the end.
 
-![A dispute narrows a trace of 757 operations to one recomputed cell in 17 rounds](figures/testnet2-dispute.svg)
+![A dispute narrows a trace of hundreds of operations to one recomputed cell](figures/testnet2-dispute.svg)
 
 *The disagreement is always in the half that differs. Each round halves what is left to look at, so the chain never needs the model, only the hashes and one cell.*
 
-1. **Walk down the trace.** At each round the chain holds a node where the two disagree. Each posts the two children (64 bytes). The chain keeps the half that differs. About ten rounds for a model of 757 operations. A party that does not move within two minutes loses.
+1. **Walk down the trace.** At each round the chain holds a node where the two disagree. Each posts the two children (64 bytes). The chain keeps the half that differs. About ten rounds for a model of 652 operations. Each side has one clock for the whole dispute, like chess players: 180 blocks (half an hour), and never less than 12 blocks for one answer. A side whose clock runs out loses.
 2. **Walk down the tensor.** Inside the first operation whose output differs, the same descent over its chunks of 1,024 values.
 3. **Open one cell.** The party that is right opens the differing value with Merkle paths, the input rows that cell depends on (against the agreed earlier roots) and the weight row (against the weights root).
 4. **Judge.** The chain recomputes that cell with the integer code of section 06. The party whose value is not the recomputed one **loses its stake: half to the winner, half burned**. If both are wrong, both lose.
 
-On a real model, with one wrong cell in Qwen3-Embedding-4B, a dispute ends in **17 to 18 rounds and 13 KB of moves in total**, the largest move being 7 KB `[MEASURED]`. An accusation of a correct trace fails at step 4, because the judge recomputes the same value, so a wrong challenger loses its own challenge bond. The judged object is bounded, and the number of disputes judged per block is limited.
+If the operation is an attention, whose value depends on every earlier token, the two sides first post the partial results of that one value (scores, then weights, then sums) and split again, so the judge never reads a whole row.
+
+On a real model, with one wrong value in Qwen3-4B, a dispute ends in **43 to 49 moves, both sides counted, and 9 to 22 KB in total** `[MEASURED]`. The clock matters: with only a few blocks for each answer, a cheater that also mines could win by leaving one answer out of its blocks. In simulation that wins 80 % of the disputes with 20 % of the mining power; with the clock, none up to 30 %, 0.3 % at 40 % and 17 % at 45 % `[SIMULATED]`. An accusation of a correct trace fails at step 4, because the judge recomputes the same value, so a wrong challenger loses its own challenge bond. The judged object is bounded, and the number of disputes judged per block is limited.
 
 ### Public challenge
 
@@ -267,21 +269,21 @@ A text of *N* tokens used to cost *N* jobs, about 70 seconds each on the chain: 
 
 ### What an executor commits to
 
-Step *i* is the program run on the prompt and the first *i* generated tokens; its trace root is *S<sub>i</sub>*; its token is the highest of the integer logits. The executor reveals a **generation root** over the tokens and the Merkle root of *S<sub>0</sub> … S<sub>n−1</sub>*. The traces of the steps are not kept, only their roots; a step is recomputed when a dispute reaches it.
+The whole reply is **one growing trace**. The prompt fills the first rows of every operation, and each generated token adds one row to each. An earlier row never changes when a token is added, so an executor keeps the keys and values it already has on its card and computes only the new row, as ordinary inference engines do. The executor reveals a **generation root** over the tokens and the root of that single trace.
 
 ### Dispute
 
-- **Same step roots, different tokens:** one party's token is not the arg-max of the logits of the first step where they differ. The judge takes the trace root of that step, **the whole row of logits opened against it** (about 300 KB for a 150,000-word vocabulary), computes the arg-max and compares.
-- **Different step roots:** both walk down the Merkle tree of step roots to the first differing step, at most 11 rounds for 2,048 steps. Then the ordinary game of the previous section runs on that one step.
+- **Same trace, different tokens:** one party's token is not the arg-max of the logits it comes from. The judge takes **the whole row of logits opened against the trace** (about 300 KB for a 150,000-word vocabulary), computes the arg-max and compares. Five moves in all `[MEASURED]`.
+- **Different traces:** the ordinary game of the previous section, on the part of the trace that comes from the tokens both sides agree on.
 - A claim that is no possible generation (too many tokens, a token outside the vocabulary, a token after the stop token) loses at once.
 
 ### Cost, early stop and sampling
 
-The committed trace of a step is the whole sequence, since the protocol has no cache, so the price is the sum of the compute of every step. An honest executor does not recompute from scratch: a causal model gives the same values for earlier rows, so step *i* copies them from step *i−1* (`[IMPLEMENTED]`, checked cell for cell at every length). What stays quadratic is hashing the attention tensors.
+Every row is computed and hashed once, so the price is the compute of one pass over the prompt and the reply. The first design of Testnet 2 committed to one whole trace per token and to every attention score: at 900 tokens of context, one token took 0.555 s on an A10. It now takes 0.019 s, for the same tokens `[MEASURED]`.
 
 **Early stop is refunded.** The chain knows only the agreed root, so a job with a stop token settles with a claim of the tokens and steps root, which must hash to the agreed root. The executors are paid in proportion to the steps actually run, and the rest goes back to the client.
 
-**Sampling** is integer too. Among the *top\_k* (2 to 256) highest logits, each gets a weight that halves every 16 units of raw logit below the best, and the draw is `blake3(job id, step) mod total weight`. The judge recomputes the draw from the opened row exactly, so a wrong token is still decided by one row. The seed is public: a reproducible choice, not a secret one. The context limit is **1,024 tokens** (prompt and answer together).
+**Sampling** is integer too. Among the *top\_k* (2 to 256) highest logits, each gets a weight that halves every 16 units of raw logit below the best, and the draw is `blake3(job id, step) mod total weight`. The judge recomputes the draw from the opened row exactly, so a wrong token is still decided by one row. The seed is public: a reproducible choice, not a secret one. The context limit is **32,768 tokens** (prompt and answer together); quality was measured up to 16,384.
 
 ## The four models
 
@@ -289,10 +291,10 @@ The four models were chosen to be as different as possible, to stress the same m
 
 | Model | Kind | Operations | Size on disk | Distance from the float original |
 | --- | --- | --- | --- | --- |
-| Qwen3-Embedding-4B | Text embedding, 2,560 numbers | 757 | 4.12 GiB | Cosine 0.998. STS-B Spearman 0.8693 against 0.8687. |
-| Qwen3-4B | Chat, one forward pass per step | 760 | 4.48 GiB | Perplexity 16.87 against 17.47. Same next token in 93 % of positions. |
-| Pythagoras-Prover-4B | Lean 4 proofs | 760 | 4.48 GiB | Perplexity 4.735 against 4.703. Same next token in 94.6 %. |
-| ESMC-6B | Protein language model, 80 layers | 2,081 | 5.93 GiB | Residue cosine 0.9989. Pooled embedding cosine 0.99975. |
+| Qwen3-Embedding-4B | Text embedding, 2,560 numbers | 649 | 4.12 GiB | Cosine 0.998. STS-B Spearman 0.8693 against 0.8687. |
+| Qwen3-4B | Chat, one new row per token | 652 | 4.48 GiB | Perplexity 16.87 against 17.47. Same next token in 93 % of positions. |
+| Pythagoras-Prover-4B | Lean 4 proofs | 652 | 4.48 GiB | Perplexity 4.735 against 4.703. Same next token in 94.6 %. |
+| ESMC-6B | Protein language model, 80 layers | 1,841 | 5.93 GiB | Residue cosine 0.9989. Pooled embedding cosine 0.99975. |
 
 All figures `[MEASURED]` on the integer copies.
 
@@ -322,16 +324,17 @@ Int8 tensor cores multiply signed bytes only. An int16 value is split into two s
 
 ### Measured speed
 
-| Qwen3-4B, one generation step | 4 CPU cores | NVIDIA A10 |
+| Qwen3-4B on an NVIDIA A10, commitments included | First token | Each next token |
 | --- | --- | --- |
-| 120 tokens of context | 17 s | 1.2 s |
-| 1,000 tokens of context | 169 s | 9.4 s |
+| 512 tokens of context | 0.12 s | 17 ms |
+| 4,096 tokens | 1.4 s | 18 ms |
+| 16,000 tokens | 9.6 s | 23 ms |
 
-`[MEASURED]` on the build server, with the CPU limited to four cores. A CPU with many more cores closes part of the gap: it is not measured here, and the figure above must not be read as the speed of every CPU. Hashing the trace adds about 3.5 s on four cores at 1,000 tokens and is not included. A step at 1,000 tokens took 29 s before the GPU path.
+`[MEASURED]` on one card, one request. With 32 requests together, 887 tokens per second. The same model on 30 processor cores takes 1.3 s per token. Against an ordinary engine that proves nothing (llama.cpp with weights of the same size, same card), a verified token takes 1.5 to 1.6 times as long and reading a prompt 1.5 to 2.7 times `[MEASURED]`: details in docs/28.
 
-The four models give the same trace root and output on CPU and GPU, and a real network with one GPU executor and one CPU executor on Qwen3-4B agreed and settled `[MEASURED]`. A GPU path needs about the size of the model file in video memory (4 to 6.5 GB) plus a few hundred MB.
+The four models give the same trace root and output on CPU and GPU, and a private network where one executor was an NVIDIA A10 on Linux and the other an RTX 4070 SUPER on Windows agreed on a Qwen3-4B reply and settled it `[MEASURED]`. A GPU path needs about the size of the model file in video memory (4 to 6.5 GB) plus a few hundred MB.
 
-> **Not measured.** Any GPU other than the A10 (the kernel compiles for compute capabilities 8.0, 8.6, 8.9 and 9.0), Windows, and the speed on a machine with few CPU cores. Cross-hardware determinism is the first item to prove before anything else rests on this `[OPEN]`.
+> **Two cards, not all.** The same trace roots come out of an A10 (compute capability 8.6, Linux) and an RTX 4070 SUPER (8.9, Windows), at 512, 4,096 and 16,000 tokens `[MEASURED]`. Data-centre cards of the 8.0 and 9.0 families and the RTX 50 series were not measured `[OPEN]`; a card runs a self-test before it is used.
 
 ## The compute market
 
@@ -343,7 +346,7 @@ An inference job moves through `Submit` (or `SubmitGen` / `SubmitSample`), `Hold
 
 ### Why the window counts blocks and seconds
 
-A design flaw found in Testnet 1: a window measured in blocks only closes in under a second when blocks come back to back, and a cheating worker was paid before anyone could verify. Windows in Testnet 2 depend on both blocks and seconds, and they scale with the length of a generation: the executors get 1 + *new*/32 times longer to commit a long reply, so the public challenge window scales the same way (a long result could otherwise not be re-run and challenged in time).
+A design flaw found in Testnet 1: a window measured in blocks only closes in under a second when blocks come back to back, and a cheating worker was paid before anyone could verify. Windows in Testnet 2 depend on both blocks and seconds, and they scale with the length of the text: the executors get one more unit of time for every 4,096 tokens, so the public challenge window scales the same way (a long result could otherwise not be re-run and challenged in time).
 
 ### Usefulness and the rebate
 
@@ -499,12 +502,12 @@ What this paper does not claim.
 
 - **Useful means paid and burned, not proven useful.** A client can pay for useless computation at the price of the burn.
 - **Exact is not right.** The chain proves that a model ran as written, not that its answer is true. An integer copy is close to its original and never identical.
-- **One GPU model measured.** Bit-exactness is measured on the NVIDIA A10 and the reference CPU only. Other GPU families, and Windows, are not measured.
+- **Two GPU models measured.** Bit-exactness is measured on an NVIDIA A10 (Linux), an RTX 4070 SUPER (Windows) and the reference CPU. Other GPU families are not measured.
 - **The protection against collusion depends on watchers.** If all drawn executors lie in the same way, one honest holder must recompute in time. Nothing forces anyone to watch, except a reward.
 - **Prompts are public.** A job's input is in a transaction. Private inputs are out of scope.
-- **1,024 tokens.** Prompt and answer together. A longer context needs a key-value cache that the protocol does not have; on the CPU path, 1,000 tokens needs about 24.5 GB of memory.
+- **32,768 tokens.** Prompt and answer together. Reading a long prompt stays slow: 9.6 s before the first token at 16,000 tokens on an A10.
 - **Four models, fixed in the genesis.** Open registration needs a deposit, a public reproduction and a delay, and comes later.
-- **Greedy or top-*k* sampling only**, and the cost of a long text stays quadratic in hashing.
+- **Greedy or top-*k* sampling only.**
 - **No outside audit, no finality, no defence against selfish mining**, a small security budget at launch, and the folding step of the work has no formal proof.
 - **Economic parameters are placeholders** (prices, bonds, windows, the split of a lost stake) to be tuned from measurements.
 
@@ -531,7 +534,7 @@ What this paper does not claim.
 
    Open model registration, an outside audit, then the mainnet candidate.
 
-Open work before a mainnet: determinism on a second and third GPU architecture; a dedicated cache program to make long contexts linear; a fee schedule per byte and an adaptive price floor; open registration of models; confidentiality of inputs; a third-party audit of the cryptography, the folding step, the consensus rules and the dispute game; and an independent second implementation. A mainnet should exist only if the security properties above have been demonstrated and reviewed. There is no date for it, and the testnet chain can be reset at any time.
+Open work before a mainnet: determinism on more GPU architectures; faster reading of long prompts; a fee schedule per byte and an adaptive price floor; open registration of models; confidentiality of inputs; a third-party audit of the cryptography, the folding step, the consensus rules and the dispute game; and an independent second implementation. A mainnet should exist only if the security properties above have been demonstrated and reviewed. There is no date for it, and the testnet chain can be reset at any time.
 
 Miners who help secure the public testnets receive VRL on mainnet as a thank-you: the team commits 7 % of the maximum mainnet supply to the contributors of five public testnets. No mainnet date, price or value is promised.
 
@@ -552,10 +555,10 @@ Values of the Testnet 2 design. The work parameters are the ones of the Testnet 
 | Draw delay | 2 blocks after the submission | Weighted by free bond |
 | Stake per executor | max(1 VRL, net escrow) | Default bond 5 VRL |
 | Challenge window | 30 blocks, about 5 minutes | Scales with the length of a generation |
-| Dispute move deadline | 2 minutes and 3 blocks | A silent side loses |
+| Dispute clock | 180 blocks per side, at least 12 per answer | A side whose clock runs out loses |
 | Price per billion multiply-adds | 0.001 VRL | Floor = 1 VRL + compute |
 | Trace chunk | 1,024 int16 values | Tensor Merkle leaf |
-| Context | 1,024 tokens | Prompt and answer together |
+| Context | 32,768 tokens | Prompt and answer together |
 | Sampling | *top\_k* 2 to 256 | Integer weights, public seed |
 | Snapshots | every 48 blocks | Reorganisation depth bounded by replay of 47 blocks |
 | Peer limits | 24 in, 6 out, 2 per IP, 4 per /16 | Local rule |
