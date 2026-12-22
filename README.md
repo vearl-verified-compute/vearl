@@ -4,8 +4,10 @@
 
 **Verified compute. Every answer proven.**
 
-Vearl is a proof-of-useful-work blockchain for GPUs. Miners do not spend their hardware on hashes nobody needs: they run real jobs for
-paying clients (AI models, rendering, linear algebra) in exact integer arithmetic, and the chain checks every result before anyone is paid.
+Vearl is a proof-of-useful-work blockchain for GPUs. Blocks are mined with matrix products, the computation AI models are made of. Miners
+can also take the jobs that clients post on the chain (AI models, rendering, linear algebra): they run them in exact integer arithmetic
+and are paid only once the result has been checked or its challenge window has closed. When there is no job, mining only secures the
+chain. On the testnets, jobs are paid in test tokens that have no value.
 
 [![CI](https://github.com/vearl-verified-compute/vearl/actions/workflows/ci.yml/badge.svg)](https://github.com/vearl-verified-compute/vearl/actions/workflows/ci.yml)
 [Website](https://vearl.org) · [Discord](https://discord.com/invite/8UxEtX9mE4) · [X](https://x.com/vearl_org) · [Releases](https://github.com/vearl-verified-compute/vearl/releases) · [Security policy](SECURITY.md)
@@ -33,8 +35,8 @@ wrong.
 1. A client locks an escrow and posts a job.
 2. Two executors compute it separately, without seeing each other's work, and each commits to every step.
 3. If they agree, the result stands after a challenge window and the executors are paid.
-4. If they disagree, a bisection game narrows the disagreement down to one value in fewer than 50 short moves (9 to 22 KB exchanged,
-   measured on Qwen3-4B). The chain recomputes that single value, knows who lied, and takes the liar's deposit.
+4. If they disagree, a bisection game narrows the disagreement down to one value in 43 to 51 short moves, both sides counted (9 to 22 KB
+   exchanged, measured on Qwen3-4B). The chain recomputes that single value, knows who lied, and takes the liar's deposit.
 
 Anyone can recompute a result and challenge it, so a wrong answer cannot be hidden behind a faster machine. The GPU is where the work
 is done; a CPU can verify a result but is far too slow to earn from it.
