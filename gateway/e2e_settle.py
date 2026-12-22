@@ -4,6 +4,7 @@
     B=target/release python e2e_settle.py MODEL.vmodel TOKENIZER_DIR [GENESIS_ENTRY.json]
 
 Starts 3 real nodes (2 executors that hold the model, 1 miner), an engine and the API; stops them all at the end. A model of 4B needs a 24 GB card (three copies of the weights).
+SECOND=away: the second executor is a node of another machine, started by hand with `<folder>/genesis.json`, `--mine-seed 2 --insecure-devnet-keys --worker --infer-model MODEL --peer ...:9703`.
 Public test keys, a chain that nobody else has: nothing here can touch a real network."""
 import json, os, signal, subprocess, sys, tempfile, time, urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -55,7 +56,10 @@ try:
     json.dump(g, open(f"{d}/genesis.json", "w"))
     node = lambda i, *x: start(f"node{i}", f"{B}/node", "--genesis", f"{d}/genesis.json", "--listen", f"127.0.0.1:{9700 + i}", "--data-dir", f"{d}/{i}", "--mine-seed", str(i), "--insecure-devnet-keys", *x)
     node(3, "--api", "127.0.0.1:9790")
-    for i in (1, 2):
+    away = os.environ.get("SECOND") == "away"
+    if away:
+        print("genesis:", f"{d}/genesis.json", flush=True)
+    for i in (1,) if away else (1, 2):
         node(i, "--worker", "--infer-model", model, "--peer", "127.0.0.1:9703")
     start("engine", f"{B}/vearl-engine", model, "--listen", "127.0.0.1:8790", "--active", "2", "--max-tokens", "2048")
     json.dump({"listen": "127.0.0.1:8780", "database": f"{d}/api.db", "chain": {"cli": f"{B}/vearl-cli", "node": "127.0.0.1:9703", "key": "seed:4", "max_escrow": 50, "poll": 1},

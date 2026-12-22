@@ -4,7 +4,7 @@
 |---|---|
 | Dependencies fixed (`Cargo.lock`, `--locked` in CI), all from crates.io with a checksum | Implemented |
 | List of components (SBOM, CycloneDX), `deploy/release/make_sbom.py [--check]`: 372 crates and the Python packages, same bytes at each run | Implemented |
-| Known advisories (`cargo audit`), in CI | Written, **never run** |
+| Known advisories (`cargo audit`), in CI | Implemented, run on every push. 2026-12-22: one advisory, RUSTSEC-2026-0620 (`curve25519-dalek`), only for code that a stable compiler never builds; `vearl-core/build.rs` refuses any other compiler. `bincode` 1.3.3 is no longer maintained |
 | Checksums of the packages (`SHA256SUMS.txt`) | Implemented |
 | Updates signed with Ed25519, public key built into the miner (docs/22) | Implemented |
 | Same source, same program: `node` and `vearl-wallet` built three times on one Linux machine, in two folders: identical SHA-256. With `--remap-path-prefix`, no path of the builder is left in them | **Tested locally**, one machine, one compiler (rustc 1.93.1), CPU build |

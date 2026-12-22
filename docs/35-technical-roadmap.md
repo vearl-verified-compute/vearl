@@ -16,7 +16,7 @@ An order, not dates. "Consensus" = needs a new genesis or an activation height.
 | Node: blocks on disk, light blocks, date fixes, on the seed and the pool first | no |
 | Watchers run by the project, and a page that says how many results were computed again | no |
 | Useful share of the GPU time on the explorer | no |
-| `cargo audit`, CI with a card, fuzzing for days | no |
+| CI with a card, fuzzing for days, replacement of `bincode` 1.3 | no |
 | Outside audit of the disputes and of the validation | - |
 
 ## After

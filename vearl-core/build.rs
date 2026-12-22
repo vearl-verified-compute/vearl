@@ -42,7 +42,15 @@ fn gen_fee_consts() {
     std::fs::write(out, text).unwrap();
 }
 
+/// A nightly compiler switches on the AVX-512 code of curve25519-dalek 4.1, whose scalar multiplication can be wrong (RUSTSEC-2026-0620): a node built that way could refuse a signature that
+/// the others accept. A stable compiler never contains that code. So: no nightly.
+fn refuse_nightly() {
+    let v = Command::new(env::var("RUSTC").unwrap_or_else(|_| "rustc".into())).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    assert!(!v.contains("nightly") && !v.contains("-dev"), "build with a stable Rust compiler, not {}: see RUSTSEC-2026-0620 (signatures)", v.trim());
+}
+
 fn main() {
+    refuse_nightly();
     gen_fee_consts();
     println!("cargo:rerun-if-env-changed=VEARL_UPDATE_PUBKEY");
     println!("cargo:rerun-if-changed=gpu/vearl_gpu.cu");
