@@ -318,8 +318,9 @@ fn a_reorganisation_rewrites_only_the_end_of_the_block_file() {
     wait("a2 adopts b", 60, || a2.height() >= 14 && block_hash_at(&a2, 13) == block_hash_at(&b, 13));
     b.stop();
     std::thread::sleep(Duration::from_millis(500));
-    let (h, tip) = (a2.height(), block_hash_at(&a2, a2.height() - 1));
     a2.stop();
+    std::thread::sleep(Duration::from_millis(300)); // a last block may still be on its way in: the height is read after the stop
+    let (h, tip) = (a2.height(), block_hash_at(&a2, a2.height() - 1));
     assert!(!dir.join("chain.tmp").exists(), "no full copy of the chain is written");
     // what is on disk is exactly the adopted chain
     let a3 = node_with(vec![], None, None, Some(dir.clone()));
