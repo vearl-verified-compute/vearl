@@ -1,0 +1,14 @@
+{
+  "listen": "127.0.0.1:8080",
+  "database": "/var/lib/vearl-api/api.db",
+  "models": {
+    "qwen3-4b": {
+      "engines": ["127.0.0.1:8700"],
+      "tokenizer": "/var/lib/vearl-api/qwen3-4b",
+      "stop_tokens": ["<|im_end|>", "<|endoftext|>"],
+      "logit_scale": 0.0016693,
+      "top_k": 64,
+      "max_tokens": 8192
+    }
+  }
+}

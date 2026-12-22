@@ -1,0 +1,11 @@
+{
+  "name": "@vearl/client",
+  "version": "0.1.0",
+  "description": "Client of the Vearl inference API: answers with receipts that anybody can check",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "exports": "./src/index.ts",
+  "files": ["src"],
+  "scripts": { "test": "node --test test/*.test.ts" }
+}
