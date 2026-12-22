@@ -71,3 +71,39 @@ jobs:
         run: cargo build --release --locked
       - name: test
         run: cargo test --release --locked
+
+  services:
+    name: inference API, clients, simulators
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: pip install -r gateway/requirements.txt
+      - name: API with a pretended engine
+        run: cd gateway && python -W error::SyntaxWarning test_api.py
+      - name: Python client
+        run: cd sdk/python/tests && python test_sdk.py
+      - name: TypeScript client
+        run: cd sdk/typescript && node --test test/*.test.ts
+      - name: attacks (its own assertions)
+        run: python vearl-core/tools/adversary_sim.py
+      - name: where the crates come from
+        run: python deploy/release/make_sbom.py --check && python deploy/release/make_sbom.py sbom.json "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.json
+
+  advisories:
+    name: known vulnerabilities of the crates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit --file vearl-core/Cargo.lock && cargo audit --file vearl-wallet-gui/Cargo.lock

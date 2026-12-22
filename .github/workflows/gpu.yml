@@ -1,0 +1,20 @@
+name: gpu
+
+# By hand only, on a machine of ours with an NVIDIA card registered as a runner with the label `cuda`. THERE IS NO SUCH RUNNER TODAY: this workflow has never run, and the tests on a card are
+# started by hand (docs/28). Never let it run on pull requests from outside: the code would run on our machine.
+on:
+  workflow_dispatch:
+
+jobs:
+  card:
+    runs-on: [self-hosted, linux, cuda]
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: vearl-core
+    steps:
+      - uses: actions/checkout@v4
+      - name: card
+        run: nvidia-smi --query-gpu=name,driver_version --format=csv
+      - name: tests, one file at a time on the card
+        run: cargo test --release --features gpu --no-fail-fast -- --test-threads=1

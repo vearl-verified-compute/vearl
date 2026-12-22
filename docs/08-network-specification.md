@@ -21,6 +21,9 @@ Tags (declaration order): `Hello` 0, `GetBlocks` 1, `Blocks` 2, `NewBlock` 3, `N
 | `Blocks` | `Vec<Block>` | answer (≤ 64 blocks); an empty batch = end |
 | `NewBlock` | `Block` | broadcast of a new block |
 | `NewTx` | `SignedTx` | broadcast of a transaction |
+| `LightBlock` (tag 73) | `header`, `proof Option<TileProof>`, `txs Vec<[32]>` | a new block without its transactions (identifiers only) and, for a Native block, without its proof, which the receiver rebuilds from the matrices of the epoch. **Only sent to a peer whose `node_id` starts with the 24 bits `56454C`** (branch `nextgen`); the others receive `NewBlock` |
+| `GetBlock` (tag 74) | `[32]` | asks for the whole block (one of the last 16) when a transaction of a `LightBlock` is not known; answer: `NewBlock` |
+| `GetInferQuote` (tag 75) / `InferQuote` (tag 76) | `model [32]`, `prompt u32`, `new u32`, `k u8` / `floor u64`, `most u64` | least escrow of a large-model job; largest escrow for which `k` executors have enough at stake now |
 | `GetPeers` / `Peers` | — / `Vec<String>` | address exchange (32 max) |
 | `PutProgMore` (tag 40) | `x0_root`, `ws Vec<Vec<i8>>` | continuation of the weights of a program whose input and first weights `PutProg` already deposited; the weights are appended in order (≤ 32 in total), a message staying ≤ 16 MiB |
 | `GetOpsBox` (tag 55) | `job [32]`, `ops Vec<u8>` | outputs and `Z` of **several** operations of a program in one round trip (replaces one `GetOp` request per operation) |
@@ -57,6 +60,7 @@ The data deposited by clients at a worker (`PutJob`, `PutMlp`, `PutTiled`, `PutP
 - A peer whose announced `work` is **strictly greater** than ours is synchronised: we send `GetBlocks{from = our height}`.
 - If the first block received **connects** (`height = our height`, `prev = our tip`): we validate and apply each block (`docs/07` §10.3, §11); as long as the batch is full (64), we ask again from the new height.
 - Otherwise (**fork**): the original rule downloaded **the peer's whole chain from 0** in batches of 64 (at most 200,000 blocks), **replayed it from genesis in a fresh state** and validated it entirely. (Later versions locate the common ancestor by doubling backward and reorganize atomically from state snapshots: `docs/13` §2.)
+- **Dates.** A block dated more than 60 s ahead of our clock is not a fault of the peer that sends it: it is set aside and asked for again when its time has come. A miner does not publish a block dated more than 58 s ahead: it waits, then a random delay up to 0.7 s, so that two branches limited by the dates do not grow side by side for ever.
 - `NewBlock`: if `height = our height` and `prev = our tip`, validation and broadcast; if `height ≥ our height` otherwise, the peer is treated as having more work and we synchronise; a block already seen (hash) is ignored.
 - Clock: a block whose timestamp exceeds the local clock by more than `MAX_FUTURE = 60` s is refused **at reception** (local, non-deterministic rule; the chain replayed later accepts it if it is valid).
 

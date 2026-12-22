@@ -33,8 +33,8 @@ wrong.
 1. A client locks an escrow and posts a job.
 2. Two executors compute it separately, without seeing each other's work, and each commits to every step.
 3. If they agree, the result stands after a challenge window and the executors are paid.
-4. If they disagree, a bisection game narrows the disagreement down to one operation in about 17 rounds (roughly 13 KB exchanged). The
-   chain recomputes that single operation, knows who lied, and takes the liar's deposit.
+4. If they disagree, a bisection game narrows the disagreement down to one value in fewer than 50 short moves (9 to 22 KB exchanged,
+   measured on Qwen3-4B). The chain recomputes that single value, knows who lied, and takes the liar's deposit.
 
 Anyone can recompute a result and challenge it, so a wrong answer cannot be hidden behind a faster machine. The GPU is where the work
 is done; a CPU can verify a result but is far too slow to earn from it.
@@ -43,13 +43,16 @@ The design, with each claim labelled as implemented, measured, simulated or stil
 [Testnet 2 whitepaper](docs/whitepaper-testnet2.md). Two design notes go deeper: 16-bit integer operations
 ([docs/23](docs/23-int16-arithmetic.md)) and large-model verification by blind re-execution ([docs/24](docs/24-large-model-verification.md)).
 
+An answer is one growing proof, computed with a key-value cache on the card, for up to 32,768 tokens of prompt and answer
+([docs/28](docs/28-program-version-2.md), with measures against ordinary inference engines).
+
 Testnet 2 also brings a GPU path for executors, a chain identifier in every signed transaction (so a transaction can never be replayed on
 another network) and a full round of security fixes.
 
 **Where the code is.** This repository holds the Testnet 2 code: the 16-bit integer operations (`vearl-core/src/int16.rs`), the
 verified-inference engine (`infer.rs`, `inferjob.rs`, `inferworker.rs`), the GPU executor (`vearl-core/gpu/vearl_int16.cu`,
 `int16gpu.rs`), the model exporters and simulations (`vearl-core/tools/`), the benchmark suite (`vearl-core/tools/perf/`) and the website
-of Testnet 2 (`site-t2/`), on top of the Testnet 1 code base (consensus, the compute market, the miner, the node and the wallet). The
+of Testnet 2 (`site-t2/`), an inference API with its clients (`gateway/`, `sdk/`), on top of the Testnet 1 code base (consensus, the compute market, the miner, the node and the wallet). The
 model weight files are too big to be stored here: they are published at launch, with the miner build and the download manifest.
 
 ## How the chain works
@@ -127,6 +130,10 @@ More demos (inference, rendering, linear algebra, endurance, chain split and mer
 | `docs/18` | demos, models and tools |
 | `docs/19` | contributors program of Testnet 1: how contributions are counted (a plan, not a promise) |
 | `docs/20`, `docs/21`, `docs/22` | the wallet window; relay for miners behind a router; signed miner updates |
+| `docs/28`, `docs/29` | program version 2, the format of the models of Testnet 2 (long contexts, one trace per answer); inference API and its receipts |
+| `docs/30`, `docs/31` | verification methods compared (re-execution, proofs, confidential GPUs); who can read a request |
+| `docs/34` | supply chain, keys, incidents |
+| `docs/35` | technical roadmap |
 | `docs/tokenomics/` | supply and emission tables |
 
 ## Security, contributing, license
